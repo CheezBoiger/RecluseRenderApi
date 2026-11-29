@@ -5,6 +5,7 @@
 
 #include "VulkanCommon.hpp"
 #include "VulkanAllocator.hpp"
+#include "VulkanDescriptorPool.hpp"
 
 #include <Recluse/RenderApi/Resource.hpp>
 #include <Recluse/Threading/Threading.hpp>
@@ -19,8 +20,6 @@ namespace Vulkan {
 
 typedef uint ViewId;
 typedef U64 VulkanViewType;
-
-struct Descriptor;
 
 // Vulkan resource object. This object manages the structure of a vulkan buffer or image.
 // It does not handle the destruction or creation of the buffer or image itself, nor does it track the state, 
@@ -83,6 +82,7 @@ public:
     U32                                     getWidth() const { return m_description.width; }
     U32                                     getHeight() const { return m_description.height; }
     ResourceFormat                          getDefaultFormat() const { return m_description.format; }
+    Type                                    getType() const { return m_type; }   
     
     template<typename VulkanResourceType>
     VulkanResourceType                      getAs() { return reinterpret_cast<VulkanResourceType>(m_handle); }
@@ -106,23 +106,6 @@ private:
     std::map<ViewId, Descriptor>                            m_views;
     
 };
-
-typedef struct Descriptor
-{
-    typedef U64 ViewHandle;
-    static_assert(sizeof(ViewHandle) <= sizeof(ResourceView), "ViewHandle should be same size as ResourceView");
-
-    VulkanResource::Type resourceType;
-    ResourceViewType viewType;
-    ResourceFormat format;
-    ViewHandle handle;
-    VulkanResource* resource;
-
-    template<typename Type>
-    Type getAs() const { return reinterpret_cast<Type>(handle); }
-
-    static VkImageAspectFlags       resolveImageAspectFlags(VkFormat originalFormat, ResourceFormat requestedFormat);
-} Descriptor;
 } // Vulkan
 } // RenderApi
 } // Recluse

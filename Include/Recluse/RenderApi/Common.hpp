@@ -171,6 +171,7 @@ enum ResourceViewType
     ResourceViewType_ShaderResource,
     ResourceViewType_UnorderedAccess,
     ResourceViewType_ConstantBuffer,
+    ResourceViewType_Count,
 };
 
 enum ResourceViewDimension

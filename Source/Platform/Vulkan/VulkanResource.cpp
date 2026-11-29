@@ -57,7 +57,7 @@ VulkanResource::~VulkanResource()
 {
     for (const auto& it : m_views)
     {
-        if (it.second.resourceType == VulkanResource::Image)
+        if (it.second.resource->isImage())
         {
             VkImageView view = it.second.getAs<VkImageView>();
             vkDestroyImageView(m_device, view, nullptr);
@@ -104,15 +104,19 @@ ResourceView VulkanResource::asView(const ResourceViewDescription& description)
             VkImageView view = VK_NULL_HANDLE;
             vkCreateImageView(m_device, &viewCi, nullptr, &view);
             
-            Descriptor viewId = { };
-            viewId.resourceType = VulkanResource::Image;
-            viewId.viewType = description.type;
-            viewId.handle = reinterpret_cast<Descriptor::ViewHandle>(view);
-            viewId.format = description.format;
-            viewId.resource = this;
+            Descriptor descriptor = { };
+            descriptor.viewType = description.type;
+            descriptor.handle = reinterpret_cast<Descriptor::ViewHandle>(view);
+            descriptor.format = description.format;
+            descriptor.resource = this;
 
-            m_views.insert(std::make_pair(id, viewId));
+            m_views.insert(std::make_pair(id, descriptor));
             it = m_views.find(id);
+        } 
+        else
+        {
+            // is buffer
+            
         }
     }
     
@@ -138,21 +142,6 @@ uint VulkanResource::makeResourceId()
 {
     ScopedLock _(resourceCounterMutex);
     return kNumFirstReservedIdentifers + kResourceCounter++;
-}
-
-VkImageAspectFlags Descriptor::resolveImageAspectFlags(VkFormat originalFormat, ResourceFormat requestedFormat)
-{
-    VkImageAspectFlags aspect = Vulkan::getImageAspectFlags(originalFormat);
-    switch (requestedFormat)
-    {
-        case Recluse::RenderApi::ResourceFormat_R24_Unorm_X8_Typeless:
-            aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-            break;
-        case Recluse::RenderApi::ResourceFormat_X24_Typeless_S8_Uint:
-            aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
-            break;
-    }
-    return aspect;
 }
 } // Vulkan
 } // RenderApi 
