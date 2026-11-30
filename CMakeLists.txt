@@ -52,6 +52,7 @@ install(TARGETS ${RECLUSE_RENDER_API_NAME}
         ARCHIVE DESTINATION ${RECLUSE_BUILD_PATH}/Lib)
 
 add_subdirectory(Source/Platform/Vulkan)
+add_subdirectory(Source/Platform/Direct3D12)
 
 if (ENABLE_TESTS)
 	add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/Test)
