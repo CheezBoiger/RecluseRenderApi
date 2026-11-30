@@ -64,9 +64,11 @@ private:
 
 struct ThreadContext
 {
+    DescriptorPool descriptorPool;
     std::map<VulkanDevice::QueueProperties::Index, CommandPoolContext> commandPools;
     void initialize(VkDevice device, const VulkanDevice::QueueIndices& queueIndices);
     void release(VkDevice device);
+    void reset(VkDevice device);
 };
 
 struct FrameStream

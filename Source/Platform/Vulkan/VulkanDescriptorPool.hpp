@@ -27,7 +27,10 @@ typedef struct Descriptor
 
 enum DescriptorPoolType
 {
+    // Pool is statically allocated, and freed as a whole, rather than individually.
     DescriptorPoolType_Static,
+    // Pool allows dynamic allocation and freeing, which can be prone to memory fragmentation, 
+    // and slightly slower performance if allocated/freed often.
     DescriptorPoolType_Dynamic,
 };
 

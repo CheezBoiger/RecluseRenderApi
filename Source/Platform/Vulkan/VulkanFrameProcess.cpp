@@ -49,6 +49,15 @@ void CommandPoolContext::reset(VkDevice device)
     secondary.reset(device);
 }
 
+void ThreadContext::reset(VkDevice device)
+{
+    for (auto& poolIt : commandPools)
+    {
+        poolIt.second.reset(device);
+    }
+    descriptorPool.reset(device);
+}
+
 void Frame::reset(VkDevice device)
 {
     frameStream.baseAddress = frameMemory.getBaseAddress();
@@ -60,10 +69,7 @@ void Frame::reset(VkDevice device)
 
     for (auto& it : threadContexts)
     {
-        for (auto& poolIt : it.second.commandPools)
-        {
-            poolIt.second.reset(device);
-        }
+        it.second.reset(device);
     }
 }
 
@@ -497,6 +503,16 @@ void ThreadContext::initialize(VkDevice device, const VulkanDevice::QueueIndices
     createPoolFn(queueIndices.graphics.familyIndex);
     createPoolFn(queueIndices.compute.familyIndex);
     createPoolFn(queueIndices.copy.familyIndex);
+
+    DescriptorPool::Description description = { };
+    description.maxSets = 1000;
+    description.numUniformBuffers = 1000;
+    description.numCombinedImageSamplers = 1000;
+    description.numSampledImages = 1000;
+    description.numSamplers = 1000;
+    description.numStorageBuffers = 1000;
+    description.numStorageImages = 1000;
+    descriptorPool.initialize(device, description, DescriptorPoolType_Static);
 }
 
 void ThreadContext::release(VkDevice device)
@@ -506,6 +522,8 @@ void ThreadContext::release(VkDevice device)
         it.second.release(device);
     }
     commandPools.clear();
+
+    descriptorPool.release(device);
 }
 } // Vulkan
 } // RenderApi
