@@ -9,6 +9,7 @@ set (RECLUSE_D3D12_FILES
 	${RECLUSE_D3D12_PATH}/D3D12Context.cpp
 	${RECLUSE_D3D12_PATH}/D3D12Loader.hpp
 	${RECLUSE_D3D12_PATH}/D3D12Loader.cpp
+	${RECLUSE_D3D12_PATH}/D3D12Commons.hpp
 )
 
 add_library(${RECLUSE_D3D12_NAME} SHARED ${RECLUSE_D3D12_FILES})
@@ -20,7 +21,10 @@ target_include_directories(${RECLUSE_D3D12_NAME} PRIVATE
 	${RECLUSE_FRAMEWORK_BUILD_PATH}/Include/RecluseFramework
 	${RECLUSE_BUILD_PATH}/Include/RecluseRenderApi)
 target_link_libraries(${RECLUSE_D3D12_NAME} PRIVATE ${RECLUSE_FRAMEWORK_BUILD_PATH}/Lib/RecluseFramework.lib
-	${RECLUSE_RENDER_API_NAME})
+	${RECLUSE_RENDER_API_NAME}
+	d3d12.lib
+	dxgi.lib
+	dxcore.lib)
 	
 add_dependencies(${RECLUSE_D3D12_NAME} ${RECLUSE_RENDER_API_NAME})
 
