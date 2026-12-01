@@ -19,7 +19,7 @@ target_include_directories(${RECLUSE_D3D12_NAME} PRIVATE
 	${CMAKE_SOURCE_DIR}/Source
 	${RECLUSE_FRAMEWORK_BUILD_PATH}/Include/RecluseFramework
 	${RECLUSE_BUILD_PATH}/Include/RecluseRenderApi)
-target_link_libraries(${RECLUSE_D3D12_NAME} PRIVATE ${RELUSE_FRAMEWORK_BUILD_PATH}/Lib/RecluseFramework.lib
+target_link_libraries(${RECLUSE_D3D12_NAME} PRIVATE ${RECLUSE_FRAMEWORK_BUILD_PATH}/Lib/RecluseFramework.lib
 	${RECLUSE_RENDER_API_NAME})
 	
 add_dependencies(${RECLUSE_D3D12_NAME} ${RECLUSE_RENDER_API_NAME})
