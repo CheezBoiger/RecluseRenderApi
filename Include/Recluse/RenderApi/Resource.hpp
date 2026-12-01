@@ -38,6 +38,7 @@ public:
     virtual void*                               map(const MapRange& range) = 0;
     virtual ResultCode                          unmap(const void* ptr, const MapRange& range) = 0;
     
+    virtual ResourceView                        asCbv(uint offsetBytes, uint sizeBytes) = 0;
     virtual ResourceView                        asView(const ResourceViewDescription& desc) = 0;
     virtual ResourceView                        defaultView() = 0;
 

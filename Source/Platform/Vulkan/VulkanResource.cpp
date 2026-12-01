@@ -83,6 +83,7 @@ ResourceView VulkanResource::asView(const ResourceViewDescription& description)
 
     if (it == m_views.end())
     {
+        R_ASSERT(isImage());
         if (isImage())
         {
             VkImageViewCreateInfo viewCi = { };
@@ -112,14 +113,35 @@ ResourceView VulkanResource::asView(const ResourceViewDescription& description)
 
             m_views.insert(std::make_pair(id, descriptor));
             it = m_views.find(id);
-        } 
-        else
-        {
-            // is buffer
-            
         }
     }
     
+    return reinterpret_cast<ResourceView>(&it->second);
+}
+
+ResourceView VulkanResource::asCbv(uint offsetBytes, uint sizeBytes)
+{
+    R_ASSERT(isBuffer());
+    ViewId id = combineHash32(recluseHash32(&offsetBytes, sizeof(uint)), recluseHash32(&sizeBytes, sizeof(uint)));
+    auto it = m_views.find(id);
+    if (it == m_views.end())
+    {
+        R_ASSERT(isBuffer());
+        if (isBuffer())
+        {
+            BufferView view = { };
+            view.offset = offsetBytes;
+            view.sizeBytes = sizeBytes;
+
+            Descriptor descriptor = { };
+            descriptor.viewType = ResourceViewType_ConstantBuffer;
+            *(BufferView*)(&descriptor.handle) = view;
+            descriptor.format = getDefaultFormat();
+            descriptor.resource = this;
+            m_views.insert(std::make_pair(id, descriptor));
+            it = m_views.find(id);  
+        }
+    }
     return reinterpret_cast<ResourceView>(&it->second);
 }
 

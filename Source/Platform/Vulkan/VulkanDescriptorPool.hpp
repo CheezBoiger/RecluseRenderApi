@@ -25,6 +25,12 @@ typedef struct Descriptor
     static VkImageAspectFlags       resolveImageAspectFlags(VkFormat originalFormat, ResourceFormat requestedFormat);
 } Descriptor;
 
+typedef struct BufferView
+{
+    U32 offset;
+    U32 sizeBytes;
+} BufferView;
+
 enum DescriptorPoolType
 {
     // Pool is statically allocated, and freed as a whole, rather than individually.

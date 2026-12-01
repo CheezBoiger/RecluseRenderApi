@@ -66,6 +66,7 @@ public:
 
     ResourceView                           asView(const ResourceViewDescription& description) override;
     ResourceView                           defaultView() override;
+    ResourceView                           asCbv(uint offsetBytes, uint sizeBytes) override;
     VkFormat                               getDefaultViewFormat() const { return Vulkan::getVulkanFormat(getDescription().format); }
 
     void*                                   map(const MapRange& range) override;
