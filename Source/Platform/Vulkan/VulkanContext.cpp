@@ -8,6 +8,7 @@
 #include "VulkanAdapter.hpp"
 
 #include <vector>
+#include <tuple>
 
 namespace Recluse {
 namespace RenderApi {
@@ -334,7 +335,10 @@ Adapter* VulkanContext::createAdapter(uint adapter)
         auto it = m_adapterMap[this].find(device);
         if (it == m_adapterMap[this].end())
         {
-            m_adapterMap[this].insert(std::make_pair(devices[adapter], VulkanAdapter(this, devices[adapter])));
+            m_adapterMap[this].emplace(
+                std::piecewise_construct,
+                std::forward_as_tuple(devices[adapter]),
+                std::forward_as_tuple(this, devices[adapter]));
             it = m_adapterMap[this].find(device);
         }
         nativeAdapter = &it->second;        

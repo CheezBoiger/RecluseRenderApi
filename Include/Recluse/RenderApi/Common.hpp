@@ -92,12 +92,8 @@ enum ResourceType
     ResourceType_Unknown,
     ResourceType_Buffer,
     ResourceType_Texture1D,
-    ResourceType_Texture1DArray,
     ResourceType_Texture2D,
-    ResourceType_Texture2DArray,
     ResourceType_Texture3D,
-    ResourceType_TextureCube,
-    ResourceType_TextureCubeArray,
 };
 
 
@@ -177,10 +173,14 @@ enum ResourceViewType
 enum ResourceViewDimension
 {
     ResourceViewDimension_Unknown,
+    ResourceViewDimension_Buffer,
     ResourceViewDimension_1D,
+    ResourceViewDimension_1DArray,
     ResourceViewDimension_2D,
+    ResourceViewDimension_2DArray,
     ResourceViewDimension_3D,
     ResourceViewDimension_Cube,
+    ResourceViewDimension_CubeArray,
 };
 
 struct ResourceViewDescription
@@ -188,10 +188,18 @@ struct ResourceViewDescription
     ResourceViewType        type;
     ResourceViewDimension   dimension;
     ResourceFormat          format;
-    u8                      baseMipLevel;
-    u8                      mipLevelCount;
-    u16                     baseArrayLayer;
-    u16                     arrayLayerCount;
+    union {
+        struct {
+            u8                      baseMipLevel;
+            u8                      mipLevelCount;
+            u16                     baseArrayLayer;
+            u16                     arrayLayerCount;
+        } texture;
+        struct {
+            u32                     offsetElements;
+            u32                     numElements;
+        } buffer;
+    };
 };
 
 enum CommandQueueType

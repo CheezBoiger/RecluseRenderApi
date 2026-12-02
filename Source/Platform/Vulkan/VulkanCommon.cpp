@@ -73,63 +73,130 @@ ResourceFormat getResourceFormat(VkFormat format)
 {
     switch (format)
     {
-    case VK_FORMAT_R8G8B8A8_UNORM:
-        return ResourceFormat_R8G8B8A8_Unorm;
-    case VK_FORMAT_R16G16B16A16_SFLOAT:
-        return ResourceFormat_R16G16B16A16_Float;
-    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
-        return ResourceFormat_R11G11B10_Float;
-    case VK_FORMAT_D32_SFLOAT:
-        return ResourceFormat_D32_Float;
-    case VK_FORMAT_R32_SFLOAT:
-        return ResourceFormat_R32_Float;
-    case VK_FORMAT_D24_UNORM_S8_UINT:
-        return ResourceFormat_D24_Unorm_S8_Uint;
-    case VK_FORMAT_D32_SFLOAT_S8_UINT:
-        return ResourceFormat_D32_Float_S8_Uint;
-    case VK_FORMAT_R16G16_SFLOAT:
-        return ResourceFormat_R16G16_Float;
-    case VK_FORMAT_B8G8R8A8_SRGB:
-        return ResourceFormat_B8G8R8A8_Srgb;
-    case VK_FORMAT_R32G32B32A32_SFLOAT:
-        return ResourceFormat_R32G32B32A32_Float;
-    case VK_FORMAT_R32G32B32A32_UINT:
-        return ResourceFormat_R32G32B32A32_Uint;
-    case VK_FORMAT_R8_UINT:
-        return ResourceFormat_R8_Uint;
-    case VK_FORMAT_R32G32_SFLOAT:
-        return ResourceFormat_R32G32_Float;
-    case VK_FORMAT_R32G32_UINT:
-        return ResourceFormat_R32G32_Uint;
-    case VK_FORMAT_R16_UINT:
-        return ResourceFormat_R16_Uint;
-    case VK_FORMAT_R16_SFLOAT:
-        return ResourceFormat_R16_Uint;
-    case VK_FORMAT_B8G8R8A8_UNORM:
-        return ResourceFormat_B8G8R8A8_Unorm;
-    case VK_FORMAT_R32G32B32_SFLOAT:
-        return ResourceFormat_R32G32B32_Float;
-    case VK_FORMAT_R32_UINT:
-        return ResourceFormat_R32_Uint;
-    case VK_FORMAT_R32_SINT:
-        return ResourceFormat_R32_Int;
-    case VK_FORMAT_D16_UNORM:
-        return ResourceFormat_D16_Unorm;
-    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-        return ResourceFormat_BC1_Unorm;
-    case VK_FORMAT_BC2_UNORM_BLOCK:
-        return ResourceFormat_BC2_Unorm;
-    case VK_FORMAT_BC3_UNORM_BLOCK:
-        return ResourceFormat_BC3_Unorm;
-    case VK_FORMAT_BC4_UNORM_BLOCK:
-        return ResourceFormat_BC4_Unorm;
-    case VK_FORMAT_BC5_UNORM_BLOCK:
-        return ResourceFormat_BC5_Unorm;
-    case VK_FORMAT_BC7_UNORM_BLOCK:
-        return ResourceFormat_BC7_Unorm;
-    default:
-        return ResourceFormat_Unknown;
+        case VK_FORMAT_R8G8B8A8_UNORM:
+            return ResourceFormat_R8G8B8A8_Unorm;
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+            return ResourceFormat_R16G16B16A16_Float;
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+            return ResourceFormat_R11G11B10_Float;
+        case VK_FORMAT_D32_SFLOAT:
+            return ResourceFormat_D32_Float;
+        case VK_FORMAT_R32_SFLOAT:
+            return ResourceFormat_R32_Float;
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+            return ResourceFormat_D24_Unorm_S8_Uint;
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            return ResourceFormat_D32_Float_S8_Uint;
+        case VK_FORMAT_R16G16_SFLOAT:
+            return ResourceFormat_R16G16_Float;
+        case VK_FORMAT_B8G8R8A8_SRGB:
+            return ResourceFormat_B8G8R8A8_Srgb;
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+            return ResourceFormat_R32G32B32A32_Float;
+        case VK_FORMAT_R32G32B32A32_UINT:
+            return ResourceFormat_R32G32B32A32_Uint;
+        case VK_FORMAT_R8_UINT:
+            return ResourceFormat_R8_Uint;
+        case VK_FORMAT_R32G32_SFLOAT:
+            return ResourceFormat_R32G32_Float;
+        case VK_FORMAT_R32G32_UINT:
+            return ResourceFormat_R32G32_Uint;
+        case VK_FORMAT_R16_UINT:
+            return ResourceFormat_R16_Uint;
+        case VK_FORMAT_R16_SFLOAT:
+            return ResourceFormat_R16_Uint;
+        case VK_FORMAT_B8G8R8A8_UNORM:
+            return ResourceFormat_B8G8R8A8_Unorm;
+        case VK_FORMAT_R32G32B32_SFLOAT:
+            return ResourceFormat_R32G32B32_Float;
+        case VK_FORMAT_R32_UINT:
+            return ResourceFormat_R32_Uint;
+        case VK_FORMAT_R32_SINT:
+            return ResourceFormat_R32_Int;
+        case VK_FORMAT_D16_UNORM:
+            return ResourceFormat_D16_Unorm;
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+            return ResourceFormat_BC1_Unorm;
+        case VK_FORMAT_BC2_UNORM_BLOCK:
+            return ResourceFormat_BC2_Unorm;
+        case VK_FORMAT_BC3_UNORM_BLOCK:
+            return ResourceFormat_BC3_Unorm;
+        case VK_FORMAT_BC4_UNORM_BLOCK:
+            return ResourceFormat_BC4_Unorm;
+        case VK_FORMAT_BC5_UNORM_BLOCK:
+            return ResourceFormat_BC5_Unorm;
+        case VK_FORMAT_BC7_UNORM_BLOCK:
+            return ResourceFormat_BC7_Unorm;
+        default:
+            return ResourceFormat_Unknown;
     }
+}
+
+
+uint getElementSizeBytes(VkFormat format)
+{
+    switch (format)
+    {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_UNORM:
+            return 4;
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+            return 8;
+        case VK_FORMAT_D32_SFLOAT:
+            return 4;
+        case VK_FORMAT_R32_SFLOAT:
+            return 4;
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+            return 4;
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            return 5;
+        case VK_FORMAT_R16G16_SFLOAT:
+            return 4;
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+            return 16;
+        case VK_FORMAT_R32G32B32A32_UINT:
+            return 16;
+        case VK_FORMAT_R32G32_SFLOAT:
+            return 8;
+        case VK_FORMAT_R32G32_UINT:
+            return 8;
+        case VK_FORMAT_R16_UINT:
+            return 2;
+        case VK_FORMAT_R16_SFLOAT:
+            return 2;
+        case VK_FORMAT_R8G8_UINT:
+            return 2;
+        case VK_FORMAT_R8G8_SINT:
+            return 2;
+        case VK_FORMAT_R8G8_UNORM:
+            return 2;
+        case VK_FORMAT_R8G8_SRGB:
+            return 2;
+        case VK_FORMAT_R32G32B32_SFLOAT:
+            return 12;
+        case VK_FORMAT_R32_UINT:
+            return 4;
+        case VK_FORMAT_R32_SINT:
+            return 4;
+        case VK_FORMAT_D16_UNORM:
+            return 2;
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8_UINT:
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8_SRGB:
+            return 1;
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+        case VK_FORMAT_BC2_UNORM_BLOCK:
+        case VK_FORMAT_BC3_UNORM_BLOCK:
+        case VK_FORMAT_BC4_UNORM_BLOCK:
+        case VK_FORMAT_BC5_UNORM_BLOCK:
+        case VK_FORMAT_BC7_UNORM_BLOCK:
+            return 16;
+        default:
+            return 1;
+    }
+    return 0;
 }
 
 VkImageLayout getImageLayout(ResourceState state)
@@ -178,9 +245,12 @@ VkImageViewType          getViewTypeFromDimension(ResourceViewDimension dimensio
     switch (dimension)
     {
         case ResourceViewDimension_1D: return VK_IMAGE_VIEW_TYPE_1D;
+        case ResourceViewDimension_1DArray: return VK_IMAGE_VIEW_TYPE_1D_ARRAY;
         case ResourceViewDimension_2D: return VK_IMAGE_VIEW_TYPE_2D;
+        case ResourceViewDimension_2DArray: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         case ResourceViewDimension_3D: return VK_IMAGE_VIEW_TYPE_3D;
         case ResourceViewDimension_Cube: return VK_IMAGE_VIEW_TYPE_CUBE;
+        case ResourceViewDimension_CubeArray: return VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
         default: return VK_IMAGE_VIEW_TYPE_MAX_ENUM;
     }
 }

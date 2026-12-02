@@ -11,6 +11,14 @@
 namespace Recluse {
 namespace RenderApi {
 
+enum PipelineType
+{
+    PipelineType_Graphics,
+    PipelineType_Mesh,
+    PipelineType_Compute,
+    PipelineType_RayTrace,
+};
+
 struct ShaderDescription
 {
     ShaderDescription()
@@ -23,18 +31,30 @@ struct ShaderDescription
 
 struct PipelineDescription
 {
-    PipelineDescription()
-        : vertexShader()
-        , pixelShader()
-        , computeShader()
-        , meshShader()
-        , raytraceShader()
-    {}
-    ShaderDescription vertexShader;
-    ShaderDescription pixelShader;
-    ShaderDescription computeShader;
-    ShaderDescription meshShader;
-    ShaderDescription raytraceShader;
+    PipelineDescription(PipelineType t = PipelineType_Graphics)
+        : type(t)
+        , graphics()
+    { }
+
+    PipelineType type;
+    union {
+        struct { 
+            ShaderDescription vs; 
+            ShaderDescription ds; 
+            ShaderDescription hs; 
+            ShaderDescription gs; 
+            ShaderDescription ps; 
+        } graphics;
+        struct { 
+            ShaderDescription cs; 
+        } compute;
+        struct {
+            ShaderDescription anyhit;
+            ShaderDescription closesthit;
+            ShaderDescription miss;
+            ShaderDescription intersection;
+        } raytrace;
+    };
 };
 
 

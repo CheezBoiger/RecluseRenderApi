@@ -3,6 +3,8 @@
 #include <Recluse/Threading/Threading.hpp>
 #include <Recluse/Serialization/Hasher.hpp>
 
+#include <utility>
+
 namespace Recluse {
 namespace RenderApi {
 namespace Vulkan {
@@ -78,12 +80,12 @@ ResultCode VulkanResource::unmap(const void* ptr, const MapRange& range)
 
 ResourceView VulkanResource::asView(const ResourceViewDescription& description)
 {
+    R_ASSERT_FORMAT(description.type != ResourceViewType_ConstantBuffer, "Use asCbv() to create a constant buffer view.");
     ViewId id = recluseHash32(&description, sizeof(const ResourceViewDescription));
     auto it = m_views.find(id);
 
     if (it == m_views.end())
     {
-        R_ASSERT(isImage());
         if (isImage())
         {
             VkImageViewCreateInfo viewCi = { };
@@ -98,10 +100,10 @@ ResourceView VulkanResource::asView(const ResourceViewDescription& description)
             viewCi.components.b = VK_COMPONENT_SWIZZLE_B;
             viewCi.components.a = VK_COMPONENT_SWIZZLE_A;
             viewCi.subresourceRange.aspectMask = Descriptor::resolveImageAspectFlags(getDefaultViewFormat(), description.format);
-            viewCi.subresourceRange.levelCount = description.mipLevelCount;
-            viewCi.subresourceRange.baseMipLevel = description.baseMipLevel;
-            viewCi.subresourceRange.baseArrayLayer = description.baseArrayLayer;
-            viewCi.subresourceRange.layerCount = description.arrayLayerCount;
+            viewCi.subresourceRange.levelCount = description.texture.mipLevelCount;
+            viewCi.subresourceRange.baseMipLevel = description.texture.baseMipLevel;
+            viewCi.subresourceRange.baseArrayLayer = description.texture.baseArrayLayer;
+            viewCi.subresourceRange.layerCount = description.texture.arrayLayerCount;
             VkImageView view = VK_NULL_HANDLE;
             vkCreateImageView(m_device, &viewCi, nullptr, &view);
             
@@ -113,9 +115,25 @@ ResourceView VulkanResource::asView(const ResourceViewDescription& description)
 
             m_views.insert(std::make_pair(id, descriptor));
             it = m_views.find(id);
+        } 
+        else if (isBuffer())
+        {
+            // Storage buffer view is the same as a regular buffer view, so we can just use the same descriptor type for both.
+            BufferView view = { };
+            const uint elementSizeBytes = getElementSizeBytes(getVulkanFormat(description.format));
+            view.offset = description.buffer.offsetElements * elementSizeBytes;
+            view.sizeBytes = description.buffer.numElements * elementSizeBytes;
+
+            Descriptor descriptor = { };
+            descriptor.viewType = description.type;
+            *(BufferView*)(&descriptor.handle) = view;
+            descriptor.format = description.format;
+            descriptor.resource = this;
+            m_views.insert(std::make_pair(id, descriptor));
+            it = m_views.find(id);
         }
     }
-    
+    R_ASSERT(it != m_views.end());
     return reinterpret_cast<ResourceView>(&it->second);
 }
 
@@ -126,7 +144,6 @@ ResourceView VulkanResource::asCbv(uint offsetBytes, uint sizeBytes)
     auto it = m_views.find(id);
     if (it == m_views.end())
     {
-        R_ASSERT(isBuffer());
         if (isBuffer())
         {
             BufferView view = { };
@@ -165,6 +182,45 @@ uint VulkanResource::makeResourceId()
     ScopedLock _(resourceCounterMutex);
     return kNumFirstReservedIdentifers + kResourceCounter++;
 }
+
+    VulkanResource::VulkanResource(VulkanResource&& other) noexcept
+        : Resource(other.getId())
+        , m_device(other.m_device)
+        , m_type(other.m_type)
+        , m_initialResourceState(other.m_initialResourceState)
+        , m_memoryAllocation(other.m_memoryAllocation)
+        , m_description(other.m_description)
+        , m_handle(other.m_handle)
+        , m_views(std::move(other.m_views))
+    {
+        other.m_device = VK_NULL_HANDLE;
+        other.m_type = None;
+        other.m_initialResourceState = ResourceState_Unknown;
+        other.m_memoryAllocation = { };
+        other.m_description = { };
+        other.m_handle = nullptr;
+    }
+
+    VulkanResource& VulkanResource::operator=(VulkanResource&& other) noexcept
+    {
+        if (this != &other)
+        {
+            m_device = other.m_device;
+            m_type = other.m_type;
+            m_initialResourceState = other.m_initialResourceState;
+            m_memoryAllocation = other.m_memoryAllocation;
+            m_description = other.m_description;
+            m_handle = other.m_handle;
+            m_views = std::move(other.m_views);
+            other.m_device = VK_NULL_HANDLE;
+            other.m_type = None;
+            other.m_initialResourceState = ResourceState_Unknown;
+            other.m_memoryAllocation = { };
+            other.m_description = { };
+            other.m_handle = nullptr;
+        }
+        return *this;
+    }
 } // Vulkan
 } // RenderApi 
 } // Recluse

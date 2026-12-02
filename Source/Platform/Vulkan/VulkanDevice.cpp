@@ -9,6 +9,7 @@
 
 #include <list>
 #include <map>
+#include <tuple>
 
 namespace Recluse {
 namespace RenderApi {
@@ -74,7 +75,10 @@ Swapchain* VulkanDevice::createSwapchain(const Swapchain::Description& descripti
     auto it = m_swapchainMap.find(surface);
     if (it == m_swapchainMap.end())
     {
-        m_swapchainMap.insert(std::make_pair(surface, VulkanSwapchain(this, surface, description)));
+        m_swapchainMap.emplace(
+            std::piecewise_construct,
+            std::forward_as_tuple(surface),
+            std::forward_as_tuple(this, surface, description));
         return &m_swapchainMap[surface];
     }
     return nullptr;

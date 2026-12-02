@@ -474,7 +474,10 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
     
     if (result == VK_SUCCESS)
     {
-        g_deviceMap[this].insert(std::make_pair(device, VulkanDevice(this, device, indices)));
+        g_deviceMap[this].emplace(
+            std::piecewise_construct,
+            std::forward_as_tuple(device),
+            std::forward_as_tuple(this, device, indices));
         return &g_deviceMap[this][device];
     }
     

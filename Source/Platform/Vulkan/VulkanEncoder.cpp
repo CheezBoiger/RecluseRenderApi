@@ -218,6 +218,10 @@ VkResult VulkanCommandListEncoder::encode(const CommandStreamChunk& chunk, State
                 beginRenderPass(tracker, address);
                 break;
             }
+            case CommandOpcode_BindResourceTable:
+                break;
+            case CommandOpcode_BindSamplerTable:
+                break;
             default:
                 break;
         }

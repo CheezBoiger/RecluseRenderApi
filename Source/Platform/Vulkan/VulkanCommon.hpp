@@ -23,6 +23,7 @@ namespace RenderApi {
 namespace Vulkan {
 
 extern VkFormat                 getVulkanFormat(ResourceFormat format);
+extern uint                     getElementSizeBytes(VkFormat format);
 extern ResourceFormat           getResourceFormat(VkFormat format);
 extern VkImageLayout            getImageLayout(ResourceState state);
 extern VkImageViewType          getViewTypeFromDimension(ResourceViewDimension dimension);

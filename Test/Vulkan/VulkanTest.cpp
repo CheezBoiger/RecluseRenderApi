@@ -208,10 +208,10 @@ TEST(VulkanTest, CreateDevice)
         commandlist1.transition(swapchain->currentBackbuffer(), ResourceState_RenderTarget);
         ResourceViewDescription desc = { };
         desc.type = ResourceViewType_RenderTarget;
-        desc.mipLevelCount = 1;
-        desc.baseMipLevel = 0;
-        desc.baseArrayLayer = 0;
-        desc.arrayLayerCount = 1;
+        desc.texture.mipLevelCount = 1;
+        desc.texture.baseMipLevel = 0;
+        desc.texture.baseArrayLayer = 0;
+        desc.texture.arrayLayerCount = 1;
         desc.dimension = ResourceViewDimension_2D;
         desc.format = ResourceFormat_R8G8B8A8_Unorm;
         ResourceView rtv = swapchain->currentBackbuffer()->asView(desc);

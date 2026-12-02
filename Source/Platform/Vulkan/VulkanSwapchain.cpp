@@ -257,18 +257,18 @@ void VulkanSwapchain::initializeSwapchainResources()
         R_ASSERT(result == VK_SUCCESS);
  
        images.resize(swapchainImageCount);
-        m_imageResources.resize(m_description.numFrames);
+        m_imageResources.reserve(m_description.numFrames);
 
         vkGetSwapchainImagesKHR(m_device, m_swapchain, &swapchainImageCount, images.data());
         R_ASSERT(result == VK_SUCCESS);
     }
 
-    for (uint i = 0; i < m_imageResources.size(); ++i)
+    for (uint i = 0; i < images.size(); ++i)
     {
         // Make the handlers.
-        m_imageResources[i] = std::move(VulkanResource(m_device, images[i], { i }));
+        m_imageResources.emplace_back(m_device, images[i], ResourceId{ i });
         // The resource database isn't aware of the new resource state transition. so we will need to figure out 
-        // a way to reset it.
+        // a way to reset it/.
         Resource::Description desc = { };
         desc.width = m_description.renderWidth;
         desc.height = m_description.renderHeight;

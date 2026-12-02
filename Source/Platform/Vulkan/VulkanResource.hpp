@@ -61,6 +61,12 @@ public:
         , m_memoryAllocation({})
         , m_description({})
         , m_handle(reinterpret_cast<ResourceHandle>(image)) { }
+
+    VulkanResource(const VulkanResource&) = delete;
+    VulkanResource& operator=(const VulkanResource&) = delete;
+
+    VulkanResource(VulkanResource&& other) noexcept;
+    VulkanResource& operator=(VulkanResource&& other) noexcept;
     
     virtual                                 ~VulkanResource();
 
