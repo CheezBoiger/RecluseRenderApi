@@ -78,6 +78,13 @@ struct ResourceTransition
     ResourceState newState;
 };
 
+
+struct BindingInput
+{
+    void* ptr;
+    uint sizeBytes;
+};
+
 // CommandList is actually a recorder, which handles command list generation from the application.
 // This list is then processed by specific platforms without needing to do too many 
 // vtable lookups per drawcall.
@@ -140,18 +147,18 @@ public:
     // Allocate a resource table for the command list. This is a table of resources that can be bound to the command list.
     // The allocation is temporary, and will be freed when the command list is reset. The resource table is used to bind resources to the command list.
     template<typename ResourceTableType>
-    ResourceTableType* allocateResourceTable(U32 numResources)
+    ResourceTableType* allocateResourceTable(U32 numTables = 1)
     {
-        ResourceTableType* table = m_resourceAllocator.allocate<ResourceTableType>(1);
+        ResourceTableType* table = m_resourceAllocator.allocate<ResourceTableType>(numTables * sizeof(ResourceTableType));
         return table;
     }
 
     // Sampler table is a table of samplers that can be bound to the command list.
     // The allocation is temporary, and will be freed when the command list is reset. The sampler table is used to bind samplers to the command list.
     template<typename SamplerTableType>
-    SamplerTableType* allocateSamplerTable(U32 numSamplers)
+    SamplerTableType* allocateSamplerTable(U32 numTables = 1)
     {
-        SamplerTableType* table = m_resourceAllocator.allocate<SamplerTableType>(1);
+        SamplerTableType* table = m_resourceAllocator.allocate<SamplerTableType>(numTables * sizeof(SamplerTableType));
         return table;
     }
     

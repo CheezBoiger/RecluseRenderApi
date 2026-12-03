@@ -53,6 +53,7 @@ public:
         : m_totalMemory(0ull)
         , m_memoryTypeIndex(0ull) 
         , m_memoryHandle(VK_NULL_HANDLE)
+        , m_heapType(HeapType_Unknown)
     { }
 
     ~HeapInstance() { }

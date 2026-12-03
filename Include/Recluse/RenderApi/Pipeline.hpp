@@ -19,6 +19,22 @@ enum PipelineType
     PipelineType_RayTrace,
 };
 
+struct DescriptorTableLayout 
+{
+    ResourceViewType type;
+    uint space;
+    uint offset;
+    uint numDescriptors;
+};
+
+struct Input
+{
+    DescriptorTableLayout layouts[2] = { 
+        { ResourceViewType_ConstantBuffer, 0, 0, 1 },
+        { ResourceViewType_ShaderResource, 0, 0, 1 }
+    };
+};
+
 struct ShaderDescription
 {
     ShaderDescription()
@@ -29,14 +45,26 @@ struct ShaderDescription
     const char* entryPoint;
 };
 
+// LayoutHandle requires an array of BindLayout types,
+// Or at least an object with layout types.
+struct DescriptorLayout
+{
+    typedef void* Handle;
+    Handle handle;
+    uint sizeBytes;
+};
+
 struct PipelineDescription
 {
     PipelineDescription(PipelineType t = PipelineType_Graphics)
         : type(t)
+        , layout({})
         , graphics()
     { }
 
     PipelineType type;
+    DescriptorLayout layout;
+
     union {
         struct { 
             ShaderDescription vs; 
