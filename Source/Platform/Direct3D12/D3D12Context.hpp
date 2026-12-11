@@ -20,8 +20,6 @@ public:
     D3D12Context(const D3D12Context&) = delete;
     D3D12Context& operator=(const D3D12Context&) = delete;
 
-    
-
     u32             enumerateAdapterInformation(Adapter::Information* adapterInformation, u32 maxAdapters) override;
     Adapter*        createAdapter(uint index) override;
     ResultCode      freeAdapter(Adapter* adapter) override;
