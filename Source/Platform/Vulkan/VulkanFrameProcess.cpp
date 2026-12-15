@@ -330,11 +330,14 @@ void CommandPoolContext::CommandPool::release(VkDevice device)
 
     if (!persistentCommandBuffers.empty())
     {
-        for (auto& it : persistentCommandBuffers)
-        {
-            vkFreeCommandBuffers(device, 
-                pool[PoolType_Persistent], 1, &it.second);
-        }
+        persistentCommandBuffers.for_each([&](CommandList::Id id, VkCommandBuffer it) {
+            vkFreeCommandBuffers(device, pool[PoolType_Persistent], 1, &it);
+        });
+        //for (auto& it : persistentCommandBuffers)
+        //{
+        //    vkFreeCommandBuffers(device, 
+        //        pool[PoolType_Persistent], 1, &it.second);
+        //}
     }
 
     for (uint i = 0; i < PoolType_Count; ++i)
@@ -458,8 +461,8 @@ VkCommandBuffer CommandPoolContext::obtainCommandBuffer(VkDevice device, Command
 
 VkCommandBuffer CommandPoolContext::CommandPool::obtainPersistentCommandBuffer(VkDevice device, CommandList::Id id)
 {
-    auto it = persistentCommandBuffers.find(id);
-    if (it == persistentCommandBuffers.end())
+    auto it = persistentCommandBuffers.refer(id);
+    if (it == VK_NULL_HANDLE)
     {
 
         VkCommandBuffer buffer = VK_NULL_HANDLE;
@@ -472,10 +475,10 @@ VkCommandBuffer CommandPoolContext::CommandPool::obtainPersistentCommandBuffer(V
         
         VkResult result = vkAllocateCommandBuffers(device, &allocateIf, &buffer);
         R_ASSERT(result == VK_SUCCESS);
-        persistentCommandBuffers[id] = buffer;
-        it = persistentCommandBuffers.find(id);
+        persistentCommandBuffers.insert(id, std::move(buffer));
+        it = persistentCommandBuffers.refer(id);
     }
-    return it->second;
+    return it;
 }
 
 void CommandPoolContext::CommandPool::reset(VkDevice device)

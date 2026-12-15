@@ -5,7 +5,7 @@
 
 #include <Recluse/Threading/ThreadPool.hpp>
 #include <Recluse/RenderApi/Device.hpp>
-#include <Recluse/Structures/LruCache.hpp>
+#include <Recluse/Structures/LifetimeCache.hpp>
 #include <Recluse/Memory/MemoryArena.hpp>
 #include <Recluse/Threading/Threading.hpp>
 
@@ -32,7 +32,7 @@ struct CommandPoolContext
         };
 
         VkCommandPool                   pool[PoolType_Count];
-        std::unordered_map<CommandList::Id, VkCommandBuffer> persistentCommandBuffers;
+        lifetime_cache<CommandList::Id, VkCommandBuffer> persistentCommandBuffers;
         std::vector<VkCommandBuffer> commandbuffers;
         uint currentCbIndex;
         VkCommandBufferLevel level;
