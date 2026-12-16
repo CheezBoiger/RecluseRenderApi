@@ -484,8 +484,7 @@ VkCommandBuffer CommandPoolContext::obtainCommandBuffer(VkDevice device, Command
 
 VkCommandBuffer CommandPoolContext::CommandPool::obtainPersistentCommandBuffer(VkDevice device, CommandList::Id id)
 {
-    auto it = persistentCommandBuffers.refer(id);
-    if (it == VK_NULL_HANDLE)
+    if (!persistentCommandBuffers.contains(id))
     {
 
         VkCommandBuffer buffer = VK_NULL_HANDLE;
@@ -499,9 +498,8 @@ VkCommandBuffer CommandPoolContext::CommandPool::obtainPersistentCommandBuffer(V
         VkResult result = vkAllocateCommandBuffers(device, &allocateIf, &buffer);
         R_ASSERT(result == VK_SUCCESS);
         persistentCommandBuffers.insert(id, std::move(buffer));
-        it = persistentCommandBuffers.refer(id);
     }
-    return it;
+    return persistentCommandBuffers.refer(id);
 }
 
 void CommandPoolContext::CommandPool::reset(VkDevice device)
@@ -510,6 +508,10 @@ void CommandPoolContext::CommandPool::reset(VkDevice device)
 
     VkResult result = vkResetCommandPool(device, pool[PoolType_Dynamic], VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT);
     R_ASSERT(result == VK_SUCCESS);
+    persistentCommandBuffers.update_tick();
+    persistentCommandBuffers.check(1, 10, [&](CommandList::Id id, VkCommandBuffer buffer) {
+        vkFreeCommandBuffers(device, pool[PoolType_Persistent], 1, &buffer);
+        });
 }
 
 void ThreadContext::initialize(VkDevice device, const VulkanDevice::QueueIndices& queueIndices)
