@@ -64,7 +64,7 @@ private:
 
 struct ThreadContext
 {
-    DescriptorPool descriptorPool;
+    std::vector<DescriptorPool> descriptorPool;
     std::map<VulkanDevice::QueueProperties::Index, CommandPoolContext> commandPools;
     void initialize(VkDevice device, const VulkanDevice::QueueIndices& queueIndices);
     void release(VkDevice device);
@@ -195,6 +195,9 @@ private:
 
     void initialize();
     uint queryFamilyIndex(CommandQueueType type);
+    void fillPresent(Frame& frame, VulkanSwapchain* swapchain);
+    void fillWaitSemaphores(Frame& frame, CommandQueueType type, VkSemaphore* semaphores, uint numSemaphores);
+    void fillSignalSemaphores(Frame& frame, CommandQueueType type, VkSemaphore* semaphores, uint numSemaphores);
 
     std::vector<Frame>                  m_frames;
     uint                                m_currentFrameIndex;

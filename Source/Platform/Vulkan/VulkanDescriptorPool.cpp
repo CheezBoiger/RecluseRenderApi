@@ -26,7 +26,7 @@ VkImageAspectFlags Descriptor::resolveImageAspectFlags(VkFormat originalFormat, 
     return aspect;
 }
 
-ResultCode DescriptorPool::initialize(VkDevice device, const Description& description, DescriptorPoolType type)
+VkResult DescriptorPool::initialize(VkDevice device, const Description& description, DescriptorPoolType type)
 {
     R_ASSERT(m_pool == VK_NULL_HANDLE);
 
@@ -56,15 +56,15 @@ ResultCode DescriptorPool::initialize(VkDevice device, const Description& descri
     poolCi.pPoolSizes = descriptorSizes;
 
     VkResult result = vkCreateDescriptorPool(device, &poolCi, nullptr, &m_pool);
-    return result == VK_SUCCESS ? RecluseResult_Ok : RecluseResult_Failed;
+    return result;
 }
 
-ResultCode DescriptorPool::release(VkDevice device)
+VkResult DescriptorPool::release(VkDevice device)
 {
     if (m_pool)
         vkDestroyDescriptorPool(device, m_pool, nullptr);
     m_pool = VK_NULL_HANDLE;
-    return RecluseResult_Ok;
+    return VK_SUCCESS;
 }
 
 DescriptorPool::~DescriptorPool()
@@ -86,10 +86,10 @@ DescriptorPool& DescriptorPool::operator=(DescriptorPool&& other) noexcept
     return (*this);
 }
 
-ResultCode DescriptorPool::allocate(VkDevice device, uint numSets, VkDescriptorSetLayout* layouts, VkDescriptorSet* setsOut)
+VkResult DescriptorPool::allocate(VkDevice device, uint numSets, VkDescriptorSetLayout* layouts, VkDescriptorSet* setsOut)
 {
     R_ASSERT(m_pool != VK_NULL_HANDLE);
-    if (numSets == 0) return RecluseResult_InvalidArgs;
+    if (numSets == 0) return VK_ERROR_INITIALIZATION_FAILED;
     VkDescriptorSetAllocateInfo info = { };
     info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     info.descriptorPool = m_pool;
@@ -98,22 +98,22 @@ ResultCode DescriptorPool::allocate(VkDevice device, uint numSets, VkDescriptorS
     info.pNext = nullptr;
 
     VkResult result = vkAllocateDescriptorSets(device, &info, setsOut);
-    return result == VK_SUCCESS ? RecluseResult_Ok : RecluseResult_Failed;
+    return result;
 }
 
-ResultCode DescriptorPool::free(VkDevice device, uint numSets, VkDescriptorSet* sets)
+VkResult DescriptorPool::free(VkDevice device, uint numSets, VkDescriptorSet* sets)
 {
     R_ASSERT(m_type == DescriptorPoolType_Dynamic);
     VkResult result = vkFreeDescriptorSets(device, m_pool, numSets, sets);
     
-    return result == VK_SUCCESS ? RecluseResult_Ok : RecluseResult_Failed;
+    return result;
 }
 
-ResultCode DescriptorPool::reset(VkDevice device)
+VkResult DescriptorPool::reset(VkDevice device)
 {
     R_ASSERT(m_pool != VK_NULL_HANDLE);
     VkResult result = vkResetDescriptorPool(device, m_pool, 0);
-    return result == VK_SUCCESS ? RecluseResult_Ok : RecluseResult_Failed;
+    return result;
 }
 } // Vulkan
 } // RenderApi

@@ -55,7 +55,11 @@ void ThreadContext::reset(VkDevice device)
     {
         poolIt.second.reset(device);
     }
-    descriptorPool.reset(device);
+
+    for (auto& pool : descriptorPool)
+    {
+        pool.reset(device);
+    }
 }
 
 void Frame::reset(VkDevice device)
@@ -78,6 +82,28 @@ FrameHandle VulkanFrameProcess::endFrame()
     uint frameIndex = currentFrameIndex();
     Frame& frame = m_frames[frameIndex];
 
+    fillWaitSemaphores(frame, CommandQueueType_Graphics, nullptr, 0);
+
+    if (m_swapchainRef)
+    {
+        fillSignalSemaphores(frame, CommandQueueType_Graphics, nullptr, 0);
+
+        fillPresent(frame, m_swapchainRef);
+    }
+
+    FrameHandle handle = reinterpret_cast<FrameHandle>(&frame.frameStream);
+
+    // Reset the swapchain link.
+    m_swapchainRef = nullptr;
+
+    // Wait for the thread pool to finish encoding all command lists.
+    m_workerPool.waitIdle();
+
+    return handle;
+}
+
+void VulkanFrameProcess::fillWaitSemaphores(Frame& frame, CommandQueueType type, VkSemaphore* semaphores, uint numSemaphores)
+{
     UPtr addr = frame.frameStream.baseAddress;
     const UPtr endAddr = addr + frame.frameStream.sizeBytes;
     if (addr < endAddr)
@@ -98,61 +124,58 @@ FrameHandle VulkanFrameProcess::endFrame()
             *waitSemaphoreCount             += 1;
         }
     }
+}
 
-    if (m_swapchainRef)
+void VulkanFrameProcess::fillSignalSemaphores(Frame& frame, CommandQueueType type, VkSemaphore* semaphores, uint numSemaphores)
+{
+    UPtr addr = frame.frameStream.baseAddress;
+    const UPtr endAddr = addr + frame.frameStream.sizeBytes;
+    if (frame.frameStream.sizeBytes != 0)
     {
-        if (frame.frameStream.sizeBytes != 0)
+        while (addr < endAddr)
         {
-            while (addr < endAddr)
-            {
-                const uint sizeBytes = sizeof(SubmitType) + sizeof(uint) * 3 + sizeof(CommandQueueType) + sizeof(UPtr) + sizeof(VkFence) * kNumMaxSignalFences;
-                if ((addr + sizeBytes) >= endAddr)
-                    break;
-                addr += sizeBytes;
-            }
-            uint* numSignalSemaphores           = reinterpret_cast<uint*>(addr + sizeof(SubmitType) + sizeof(uint) * 2);
-            const uint commandBufferCount       = *reinterpret_cast<uint*>(addr + sizeof(SubmitType));
-            // TODO: We should definitely make structures for these, as the pointer logic is atrocious.
-            UPtr data                           = *reinterpret_cast<UPtr*>(addr + sizeof(SubmitType) + sizeof(uint) * 3 + sizeof(CommandQueueType));
-            VkSemaphore* waitSemaphorePtr       = reinterpret_cast<VkSemaphore*>(data + sizeof(VkCommandBuffer) * commandBufferCount + 
-                                                    sizeof(VkPipelineStageFlags) * commandBufferCount);
-            VkSemaphore* signalSemaphorePtr     = reinterpret_cast<VkSemaphore*>(data + sizeof(VkCommandBuffer) * commandBufferCount + 
-                                                    sizeof(VkPipelineStageFlags) * commandBufferCount + sizeof(VkSemaphore) * kNumMaxWaitSemaphores);
-            signalSemaphorePtr[*numSignalSemaphores] = m_swapchainRef->currentSignalSemaphore();
-            *numSignalSemaphores                += 1;
+            const uint sizeBytes = sizeof(SubmitType) + sizeof(uint) * 3 + sizeof(CommandQueueType) + sizeof(UPtr) + sizeof(VkFence) * kNumMaxSignalFences;
+            if ((addr + sizeBytes) >= endAddr)
+                break;
+            addr += sizeBytes;
         }
-
-        const uint submitSizeBytes  = sizeof(SubmitType) + sizeof(VkPresentInfoKHR);
-        const uint scratchSizeBytes = sizeof(VkSwapchainKHR) + sizeof(uint) + sizeof(VkSemaphore);
-
-        PacketBuilder builder(frame.frameMemory.allocate(submitSizeBytes));
-        builder.write<SubmitType>(SubmitType_Present);
-        VkPresentInfoKHR* info      = builder.write<VkPresentInfoKHR>();
-
-        PacketBuilder swapchainBuilder(frame.scratch.allocate(scratchSizeBytes));
-        VkSwapchainKHR* swapchain   = swapchainBuilder.write<VkSwapchainKHR>(m_swapchainRef->get());
-        uint* imageIndex            = swapchainBuilder.write<uint>(m_swapchainRef->currentImageIndex());
-        VkSemaphore* semaphore      = swapchainBuilder.write<VkSemaphore>(m_swapchainRef->currentSignalSemaphore());
-    
-        info->sType                 = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-        info->pImageIndices         = imageIndex;
-        info->swapchainCount        = 1;
-        info->pSwapchains           = swapchain;
-        info->pWaitSemaphores       = semaphore;
-        info->waitSemaphoreCount    = 1;
-
-        frame.frameStream.sizeBytes += submitSizeBytes;
+        uint* numSignalSemaphores           = reinterpret_cast<uint*>(addr + sizeof(SubmitType) + sizeof(uint) * 2);
+        const uint commandBufferCount       = *reinterpret_cast<uint*>(addr + sizeof(SubmitType));
+        // TODO: We should definitely make structures for these, as the pointer logic is atrocious.
+        UPtr data                           = *reinterpret_cast<UPtr*>(addr + sizeof(SubmitType) + sizeof(uint) * 3 + sizeof(CommandQueueType));
+        VkSemaphore* waitSemaphorePtr       = reinterpret_cast<VkSemaphore*>(data + sizeof(VkCommandBuffer) * commandBufferCount + 
+                                                sizeof(VkPipelineStageFlags) * commandBufferCount);
+        VkSemaphore* signalSemaphorePtr     = reinterpret_cast<VkSemaphore*>(data + sizeof(VkCommandBuffer) * commandBufferCount + 
+                                                sizeof(VkPipelineStageFlags) * commandBufferCount + sizeof(VkSemaphore) * kNumMaxWaitSemaphores);
+        signalSemaphorePtr[*numSignalSemaphores] = m_swapchainRef->currentSignalSemaphore();
+        *numSignalSemaphores                += 1;
     }
+}
 
-    FrameHandle handle = reinterpret_cast<FrameHandle>(&frame.frameStream);
+void VulkanFrameProcess::fillPresent(Frame& frame, VulkanSwapchain* swapchain)
+{
+    const uint submitSizeBytes      = sizeof(SubmitType) + sizeof(VkPresentInfoKHR);
+    const uint scratchSizeBytes     = sizeof(VkSwapchainKHR) + sizeof(uint) + sizeof(VkSemaphore);
 
-    // Reset the swapchain link.
-    m_swapchainRef = nullptr;
+    PacketBuilder builder(frame.frameMemory.allocate(submitSizeBytes));
+    builder.write<SubmitType>(SubmitType_Present);
 
-    // Wait for the thread pool to finish encoding all command lists.
-    m_workerPool.waitIdle();
+    VkPresentInfoKHR* info  = builder.write<VkPresentInfoKHR>();
 
-    return handle;
+    PacketBuilder swapchainBuilder(frame.scratch.allocate(scratchSizeBytes));
+
+    VkSwapchainKHR* swapchainOut    = swapchainBuilder.write<VkSwapchainKHR>(swapchain->get());
+    uint* imageIndex                = swapchainBuilder.write<uint>(swapchain->currentImageIndex());
+    VkSemaphore* semaphore          = swapchainBuilder.write<VkSemaphore>(swapchain->currentSignalSemaphore());
+
+    info->sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    info->pImageIndices = imageIndex;
+    info->swapchainCount = 1;
+    info->pSwapchains = swapchainOut;
+    info->pWaitSemaphores = semaphore;
+    info->waitSemaphoreCount = 1;
+
+    frame.frameStream.sizeBytes += submitSizeBytes;
 }
 
 ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, CommandList** lists, uint numLists)
@@ -515,7 +538,8 @@ void ThreadContext::initialize(VkDevice device, const VulkanDevice::QueueIndices
     description.numSamplers = 1000;
     description.numStorageBuffers = 1000;
     description.numStorageImages = 1000;
-    descriptorPool.initialize(device, description, DescriptorPoolType_Static);
+    descriptorPool.push_back(DescriptorPool());
+    descriptorPool.back().initialize(device, description, DescriptorPoolType_Static);
 }
 
 void ThreadContext::release(VkDevice device)
@@ -526,7 +550,11 @@ void ThreadContext::release(VkDevice device)
     }
     commandPools.clear();
 
-    descriptorPool.release(device);
+    for (auto& pool : descriptorPool)
+    {
+        pool.release(device);
+    }
+    descriptorPool.clear();
 }
 } // Vulkan
 } // RenderApi

@@ -65,13 +65,13 @@ public:
     DescriptorPool(const DescriptorPool& p) noexcept = delete;
     DescriptorPool& operator=(const DescriptorPool& p) noexcept = delete;
 
-    ResultCode initialize(VkDevice device, const Description& desc, DescriptorPoolType type);
-    ResultCode release(VkDevice device);
+    VkResult initialize(VkDevice device, const Description& desc, DescriptorPoolType type);
+    VkResult release(VkDevice device);
 
-    ResultCode reset(VkDevice device);
-    ResultCode free(VkDevice device, uint numSets, VkDescriptorSet* sets);
+    VkResult reset(VkDevice device);
+    VkResult free(VkDevice device, uint numSets, VkDescriptorSet* sets);
 
-    ResultCode allocate(VkDevice device, uint numSets, VkDescriptorSetLayout* layoutIn, VkDescriptorSet* setsOut);
+    VkResult allocate(VkDevice device, uint numSets, VkDescriptorSetLayout* layoutIn, VkDescriptorSet* setsOut);
     
 private:
     VkDescriptorPool m_pool;
