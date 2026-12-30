@@ -97,7 +97,7 @@ struct CommandHeader
 struct CommandListDescription
 {
     CommandType type;
-    CommandInstance instance;
+    Instance instance;
 };
 
 struct BindPipelineCommand
@@ -143,12 +143,14 @@ struct BindResourceTableCommand
 {
     UPtr            resourceTablePtr;
     uint            sizeBytes;
+    Instance        instance;
 };
 
 struct BindSamplerTableCommand
 {
     UPtr            samplerTablePtr;
     uint            sizeBytes;
+    Instance        instance;
 };
 
 struct BindRenderTargetsHeader

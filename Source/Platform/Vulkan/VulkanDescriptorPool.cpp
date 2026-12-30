@@ -115,6 +115,93 @@ VkResult DescriptorPool::reset(VkDevice device)
     VkResult result = vkResetDescriptorPool(device, m_pool, 0);
     return result;
 }
+
+DescriptorSetLayout::Id DescriptorSetLayout::makeHash(const VkDescriptorSetLayoutBinding* layoutBinds, uint numBinds)
+{
+    DescriptorSetLayout::Id id = 0;
+    
+    for (uint i = 0; i < numBinds; ++i)
+    {
+        id = combineHash64(id, recluseHashFast(&layoutBinds[i], sizeof(VkDescriptorSetLayoutBinding)));
+    }
+    return id;
+}
+
+DescriptorSetLayout::Id DescriptorSetLayoutSystem::createSetLayout(VkDevice device, const VkDescriptorSetLayoutBinding* layoutBinds, uint numBinds)
+{
+    DescriptorSetLayout::Id id = DescriptorSetLayout::makeHash(layoutBinds, numBinds);
+    auto it = m_layouts.find(id);
+    if (it == m_layouts.end())
+    {
+        VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayoutCreateInfo info = { };
+        info.sType          = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        info.bindingCount   = numBinds;
+        info.pBindings      = layoutBinds;
+        info.pNext          = nullptr;
+        info.flags          = 0; // Update after bind if we call vkUpdateDescriptorSet after we already bound to the commandlist.
+        VkResult result = vkCreateDescriptorSetLayout(device, &info, nullptr, &setLayout);
+        if (result == VK_SUCCESS)
+            m_layouts[id] = setLayout;
+        else
+            id = 0;
+    }
+    return id;
+}
+
+ResultCode DescriptorSetLayoutSystem::release(VkDevice device)
+{
+    for (auto& it = m_layouts.begin(); it != m_layouts.end(); ++it)
+    {
+        vkDestroyDescriptorSetLayout(device, it->second, nullptr);
+    }
+    m_layouts.clear();
+    return RecluseResult_Ok;
+}
+
+VkDescriptorSetLayout DescriptorSetLayoutSystem::get(DescriptorSetLayout::Id id) const
+{
+    auto it = m_layouts.find(id);
+    return it != m_layouts.end() ? it->second : VK_NULL_HANDLE;
+}
+
+VkDescriptorType Descriptor::resolveType(DescriptorType bindType, ResourceViewDimension dimension)
+{
+    VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+
+    switch (bindType) 
+    {
+        case DescriptorType_ConstantBuffer:         
+            type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; 
+            break;
+        case DescriptorType_Sampler:                
+            type = VK_DESCRIPTOR_TYPE_SAMPLER; 
+            break;
+        case DescriptorType_ShaderResource:
+            if (dimension == ResourceViewDimension_Buffer)
+                type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+#if defined(RECLUSE_RAYTRACING_HEADER)
+            else if (dimension == ResourceViewDimension_RayTraceAccelerationStructure)
+                type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+#endif
+            else
+                type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; 
+            break;
+        case DescriptorType_UnorderedAccess:        
+            if (dimension == ResourceViewDimension_Buffer)
+                type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+#if defined(RECLUSE_RAYTRACING_HEADER)
+            else if (dimension == ResourceViewDimension_RayTraceAccelerationStructure)
+                type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+#endif
+            else
+                type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            break;
+        default: break;
+    }
+
+    return type;
+}
 } // Vulkan
 } // RenderApi
 } // Recluse

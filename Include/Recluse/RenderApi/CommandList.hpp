@@ -20,22 +20,22 @@ class Pipeline;
 class Resource;
 class FrameProcess;
 
-enum CommandInstance : u8 
+enum Instance : u8 
 { 
     // Command instance is dynamic, and is intended to be submitted once only per frame.
     // Should be reset after every use or frame.
-    Dynamic, 
+    Instance_Dynamic, 
     // Command instance is static, and is intended to be recorded once and used for multiple 
     // submittals.
-    Static 
+    Instance_Static 
 };
 
 enum CommandType : u8 
 {
     // Command list is a primary list type. 
-    Primary, 
+    CommandType_Primary, 
     // Command list type is a bundle, to be submitted and executed by a primary command list.
-    Bundle 
+    CommandType_Bundle 
 };
 
 enum CommandListStatus
@@ -67,7 +67,7 @@ struct CommandStreamChunk
     Flags               flags;              // Flags for the chunk, such as if it is in a render pass or not.
 
     CommandType         type     : 2;       // Type of command list that this chunk belongs to.
-    CommandInstance     instance : 2;       // Instance of command list that this chunk belongs to.
+    Instance            instance : 2;       // Instance of command list that this chunk belongs to.
     b8                  reserved : 4;       // Reserved for future use.
     UPtr                inheritanceDataAddress = 0;  // Address of the inheritance data for this chunk, if it is a bundle.
 };
@@ -99,10 +99,10 @@ public:
     struct BeginDescription
     {
         CommandType type;
-        CommandInstance instance;
+        Instance instance;
     };
 
-    CommandList(MemoryArena& arena, size_t listSizeBytes = megabytes(8), size_t resourceSizeBytes = megabytes(2));
+    CommandList(memory_arena& arena, size_t listSizeBytes = megabytes(8), size_t resourceSizeBytes = megabytes(2));
 
     CommandList(const CommandList&) = delete;
     CommandList& operator=(const CommandList&) = delete;
@@ -110,7 +110,7 @@ public:
     CommandList(CommandList&& other);
     CommandList& operator=(CommandList&& other);
 
-    void begin(const BeginDescription& beginDescription = { Primary, Dynamic });
+    void begin(const BeginDescription& beginDescription = { CommandType_Primary, Instance_Dynamic });
     void end();
 
     void clearRenderTarget(uint renderTargetIndex, const F32 clearColor[4], const Rect& rect);
@@ -137,8 +137,12 @@ public:
     void endRenderPass();
 
     void bindPipeline(Pipeline* pipeline);
-    void bindResourceTable(void* resourceTablePtr, uint sizeBytes); // Binds a resource table to the command list.
-    void bindSamplerTable(void* samplerTablePtr, uint sizeBytes);  // Binds a sampler table to the command list.
+
+    // Binds a resource table to the command list. Instance will affect the storage behavior of the resource table.
+    // Static: Stores and keeps the initial resource table persistent, which should increase binding performance, but also increase memory use.
+    // Dynamic: Original, reduces memory, but requires table to consistently update, incurring a minimal performance cost.
+    void bindResourceTable(void* resourceTablePtr, uint sizeBytes, Instance instance = Instance_Dynamic);
+    void bindSamplerTable(void* samplerTablePtr, uint sizeBytes, Instance instance = Instance_Dynamic);  // Binds a sampler table to the command list.
 
     void executeBundles(CommandList** bundles, U32 numBundles);
 
@@ -214,7 +218,7 @@ private:
     // status of the command list.
     CommandListStatus m_status;
 
-    MemoryArena& m_arena;
+    memory_arena& m_arena;
 };
 } // RenderApi
 } // Recluse

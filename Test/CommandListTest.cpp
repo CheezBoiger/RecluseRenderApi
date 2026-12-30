@@ -15,7 +15,7 @@ using namespace Recluse::RenderApi;
 
 TEST(CommandListTest, SimpleCommand)
 {
-    MemoryArena arena(R_MB(16));
+    memory_arena arena(R_MB(16));
     CommandList list(arena);
 
     list.begin();

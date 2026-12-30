@@ -19,7 +19,7 @@ static CommandList::Id getId()
     return kIdCounter++;
 }
 
-CommandList::CommandList(MemoryArena& arena, size_t listSizeBytes, size_t resourceSizeBytes)
+CommandList::CommandList(memory_arena& arena, size_t listSizeBytes, size_t resourceSizeBytes)
     : m_id(kBadId)
     , m_status(CommandListStatus_Reset)
     , m_arena(arena)
@@ -99,7 +99,7 @@ void CommandList::dispatchMesh(U32 x, U32 y, U32 z)
     m_primaryChunk.sizeBytes += CommandHeader::dataSize<DispatchCommand>();
 }
 
-void CommandList::bindResourceTable(void* resourceTablePtr, uint sizeBytes)
+void CommandList::bindResourceTable(void* resourceTablePtr, uint sizeBytes, Instance instance)
 {
     CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<BindResourceTableCommand>(), 1u);
     header->opcode = CommandOpcode_BindResourceTable;
@@ -108,11 +108,12 @@ void CommandList::bindResourceTable(void* resourceTablePtr, uint sizeBytes)
     BindResourceTableCommand* command = CommandHeader::dataOffset<BindResourceTableCommand>(header);
     command->resourceTablePtr = reinterpret_cast<UPtr>(resourceTablePtr);
     command->sizeBytes = sizeBytes;
+    command->instance = instance;
 
     m_primaryChunk.sizeBytes += CommandHeader::dataSize<BindResourceTableCommand>();
 }
 
-void CommandList::bindSamplerTable(void*samplerTablePtr, uint sizeBytes)
+void CommandList::bindSamplerTable(void*samplerTablePtr, uint sizeBytes, Instance instance)
 {
     CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<BindSamplerTableCommand>(), 1u);
     header->opcode = CommandOpcode_BindSamplerTable;
@@ -121,6 +122,7 @@ void CommandList::bindSamplerTable(void*samplerTablePtr, uint sizeBytes)
     BindSamplerTableCommand* command = CommandHeader::dataOffset<BindSamplerTableCommand>(header);
     command->samplerTablePtr = reinterpret_cast<UPtr>(samplerTablePtr);
     command->sizeBytes = sizeBytes;
+    command->instance = instance;
 
     m_primaryChunk.sizeBytes += CommandHeader::dataSize<BindSamplerTableCommand>();
 }
@@ -223,8 +225,8 @@ void CommandList::transitionResources(ResourceTransition* transitions, uint numT
 {
     // TODO: Make database from the top level. not for native API, that handles resource transition state tracking.
 
-    R_ASSERT_FORMAT(m_primaryChunk.type != CommandType::Bundle, "Bundles should not transition resources! Skipping.");
-    if (m_primaryChunk.type == Bundle) return;
+    R_ASSERT_FORMAT(m_primaryChunk.type != CommandType::CommandType_Bundle, "Bundles should not transition resources! Skipping.");
+    if (m_primaryChunk.type == CommandType_Bundle) return;
     if (numTransitions == 0) return;
 
     const uint dataSizeBytes = sizeof(BarrierTransitionHeader) + sizeof(Transition) * numTransitions;
@@ -350,10 +352,10 @@ void CommandList::clearDepthStencil(ClearFlags clearFlags, F32 clearDepth, U8 cl
 
 void CommandList::reset()
 {
-    R_ASSERT_FORMAT(m_primaryChunk.instance != CommandInstance::Static, "Cannot reset a command list that is static!");
+    R_ASSERT_FORMAT(m_primaryChunk.instance != Instance_Static, "Cannot reset a command list that is static!");
     R_ASSERT_FORMAT(m_status != CommandListStatus_Recording, "Cannot reset a command list that is recording!");
 
-    if (m_primaryChunk.instance == CommandInstance::Dynamic)
+    if (m_primaryChunk.instance == Instance_Dynamic)
     {
         m_commandAllocator.reset();
         m_resourceAllocator.reset();

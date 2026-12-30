@@ -271,8 +271,65 @@ enum ClearFlag
     ClearFlag_Stencil = 0x004
 };
 
-
 typedef U32 ClearFlags;
+
+enum ShaderType
+{
+    ShaderType_None = -1,
+    ShaderType_Vertex = 0,
+    ShaderType_Hull,
+    ShaderType_TessellationControl      = ShaderType_Hull,
+    ShaderType_Domain,
+    ShaderType_TessellationEvaluation   = ShaderType_Domain,
+    ShaderType_Geometry,
+    ShaderType_Pixel,
+    ShaderType_Fragment                 = ShaderType_Pixel,
+    ShaderType_RayGeneration,
+    ShaderType_RayClosestHit,
+    ShaderType_RayAnyHit,
+    ShaderType_RayIntersect,
+    ShaderType_RayMiss,
+    ShaderType_Amplification,
+    ShaderType_Task                     = ShaderType_Amplification,
+    ShaderType_Mesh,
+    ShaderType_Compute,
+    ShaderType_Count
+};
+
+enum ShaderStage 
+{
+    ShaderStage_None                     = (ShaderType_None),
+    ShaderStage_Vertex                   = (1<<ShaderType_Vertex),
+    ShaderStage_Hull                     = (1<<ShaderType_Hull),
+    ShaderStage_TessellationControl      = ShaderStage_Hull,
+    ShaderStage_Domain                   = (1<<ShaderType_Domain),
+    ShaderStage_TessellationEvaluation   = ShaderStage_Domain,
+    ShaderStage_Geometry                 = (1<<ShaderType_Geometry),
+    ShaderStage_Pixel                    = (1<<ShaderType_Pixel),
+    ShaderStage_Fragment                 = ShaderStage_Pixel,
+    ShaderStage_RayGeneration            = (1<<ShaderType_RayGeneration),
+    ShaderStage_RayClosestHit            = (1<<ShaderType_RayClosestHit),
+    ShaderStage_RayAnyHit                = (1<<ShaderType_RayAnyHit),
+    ShaderStage_RayIntersect             = (1<<ShaderType_RayIntersect),
+    ShaderStage_RayMiss                  = (1<<ShaderType_RayMiss),
+    ShaderStage_Amplification            = (1<<ShaderType_Amplification),
+    ShaderStage_Task                     = ShaderStage_Amplification,
+    ShaderStage_Mesh                     = (1<<ShaderType_Mesh),
+    ShaderStage_Compute                  = (1<<ShaderType_Compute),
+    ShaderStage_All                      = (0xFFFFFFFF)
+};
+
+enum DescriptorType
+{
+    DescriptorType_Unknown,
+    DescriptorType_ShaderResource,
+    DescriptorType_ConstantBuffer,
+    DescriptorType_UnorderedAccess,
+    DescriptorType_Sampler,
+    DescriptorType_Count,
+};
+
+typedef U32 ShaderStageFlags;
 
 struct IApiObject
 {

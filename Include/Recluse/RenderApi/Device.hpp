@@ -71,26 +71,30 @@ public:
         B32                 enableRayTracing : 1;
         B32                 enableVariableRateShading : 1;
         B32                 enableSamplerFeedback : 1;
-        B32                 reserved : 24;
+        B32                 enablePipelineCaching : 1;
+        B32                 reserved : 23;
         CommandQueueType*   queueTypes;
         u32                 queueTypeCount;
+        const char*         pipelineCacheFilePath;
     };
 
     virtual ~Device() { }
 
     virtual FrameProcess*   createFrameProcess(const FrameProcess::Description& description = { }) = 0;
     virtual Resource*       createResource(const Resource::Description& description, void* pInitialData = nullptr, uint initialSizeBytes = 0) = 0;
-    virtual Pipeline*       createPipeline(const PipelineDescription& description) = 0;
+    virtual Pipeline        createPipeline(const PipelineDescription& description) = 0;
+
     virtual Fence           createFence() = 0;
 
     // Create a swapchain for presentation. Requires a created queue for this.
     virtual Swapchain*      createSwapchain(const Swapchain::Description& description) = 0;
 
     virtual ResultCode      freeSwapchain(Swapchain* swapchain) = 0;
-    virtual ResultCode      freePipeline(Pipeline* pipeline) = 0;
+    virtual ResultCode      freePipeline(Pipeline pipeline) = 0;
 
     virtual ResultCode      freeFrameProcess(FrameProcess* frameProcess) = 0;
     virtual ResultCode      freeFence(Fence fence) = 0;
+    virtual ResultCode      freeResource(Resource* resource) = 0;
     
     virtual ResultCode      processFrame(FrameHandle frame) = 0;
     

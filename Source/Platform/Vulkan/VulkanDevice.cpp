@@ -18,13 +18,16 @@ namespace Vulkan {
 std::map<VulkanDevice*, std::list<VulkanFrameProcess*>> g_frameProcessMap;
 
 VulkanDevice::VulkanDevice(VulkanAdapter* adapter, VkDevice device, 
-    const QueueIndices& queueIndices)
+    const QueueIndices& queueIndices, 
+    Bool enablePipelineCaching, 
+    const char* pipelineCacheFilePath)
     : m_device(device)
     , m_adapter(adapter)
     , m_queueIndices(queueIndices)
     , m_graphicsQueue(VK_NULL_HANDLE)
     , m_computeQueue(VK_NULL_HANDLE)
     , m_copyQueue(VK_NULL_HANDLE)
+    , m_pipelineSystem(adapter, device, enablePipelineCaching, pipelineCacheFilePath)
 {
     R_ASSERT(m_device != VK_NULL_HANDLE);
 
@@ -51,6 +54,7 @@ VulkanDevice::~VulkanDevice()
 
 void VulkanDevice::release()
 {
+    m_pipelineSystem.release(m_device);
     if (m_device)
     {
         vkDestroyDevice(m_device, nullptr);
@@ -64,9 +68,51 @@ Resource* VulkanDevice::createResource(const Resource::Description& description,
     return nullptr;
 }
 
-Pipeline* VulkanDevice::createPipeline(const PipelineDescription& description)
+Pipeline VulkanDevice::createPipeline(const PipelineDescription& description)
 {
-    return nullptr;
+    const size_t tables = description.layout.sizeBytes / sizeof(DescriptorTableLayout);
+    const DescriptorTableLayout* layouts = reinterpret_cast<const DescriptorTableLayout*>(description.layout.handle);
+    std::map<uint, std::vector<VkDescriptorSetLayoutBinding>> bindings;
+    std::map<uint, uint> bindOffset;
+    std::vector<DescriptorSetLayout::Id> setLayoutIds;
+    std::vector<VkDescriptorSetLayout> descriptorSetLayouts;
+
+    for (uint tableIdx = 0; tableIdx < tables; ++tableIdx)
+    {
+        const DescriptorTableLayout& tableLayout = layouts[tableIdx];
+        auto it = bindings.find(tableLayout.space);
+        if (it == bindings.end()) 
+        {
+            bindings.insert(std::make_pair(tableLayout.space, std::vector<VkDescriptorSetLayoutBinding>{ }));
+            bindOffset.insert(std::make_pair(tableLayout.space, 0));
+        }
+
+        VkDescriptorSetLayoutBinding binding = { };
+        binding.descriptorType = Descriptor::resolveType(tableLayout.type, tableLayout.dimension);
+        binding.descriptorCount = tableLayout.numDescriptors;
+        binding.binding = bindOffset[tableLayout.space] + tableLayout.offset;
+        binding.stageFlags = VK_SHADER_STAGE_ALL;
+
+        bindOffset[tableLayout.space] += tableLayout.offset + tableLayout.numDescriptors;
+    }
+
+    for (auto it = bindings.begin(); it != bindings.end(); ++it)
+    {
+        setLayoutIds.push_back(m_descriptorSetLayoutSystem.createSetLayout(m_device, 
+            it->second.data(), it->second.size()));
+        descriptorSetLayouts.push_back(m_descriptorSetLayoutSystem.get(setLayoutIds.back()));
+    }
+    
+    PipelineSystem::Description desc = { };
+    desc.pipelineDesc = &description;
+    desc.layouts = descriptorSetLayouts.data();
+    desc.numLayouts = descriptorSetLayouts.size();
+    desc.ids = setLayoutIds.data();
+
+    PipelineId id = m_pipelineSystem.createPipeline(m_device, desc, description.allowCaching);
+    Pipeline pipeline(id);
+    R_ASSERT(pipeline.isValid());
+    return pipeline;
 }
 
 Swapchain* VulkanDevice::createSwapchain(const Swapchain::Description& description)
@@ -102,9 +148,9 @@ ResultCode VulkanDevice::freeSwapchain(Swapchain* swapchain)
     return RecluseResult_NotFound;
 }
 
-ResultCode VulkanDevice::freePipeline(Pipeline* pipeline)
+ResultCode VulkanDevice::freePipeline(Pipeline pipeline)
 {
-    return RecluseResult_NoImpl;
+    return pipeline.isValid() ? RecluseResult_Ok : RecluseResult_NoImpl;
 }
 
 Fence VulkanDevice::createFence()
@@ -250,6 +296,12 @@ VkQueue VulkanDevice::queryQueue(CommandQueueType queueType)
         default: return m_graphicsQueue;
     }
     return VK_NULL_HANDLE;
+}
+
+ResultCode VulkanDevice::freeResource(Resource* resource)
+{
+    if (!resource) return RecluseResult_NullPtrExcept;
+    return RecluseResult_Ok;
 }
 } // Vulkan
 } // RenderApi 

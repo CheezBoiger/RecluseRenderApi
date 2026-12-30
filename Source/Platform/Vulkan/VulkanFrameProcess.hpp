@@ -12,6 +12,8 @@
 #include "VulkanCommon.hpp"
 #include "VulkanDevice.hpp"
 #include "VulkanResource.hpp"
+#include "VulkanDescriptorPool.hpp"
+#include "VulkanPipeline.hpp"
 
 #include <vector>
 
@@ -55,16 +57,21 @@ struct CommandPoolContext
     void reset(VkDevice device);
 
     VkCommandBuffer                 obtainCommandBuffer(VkDevice device, 
-                                        CommandType type, CommandInstance instance);
+                                        CommandType type, Instance instance);
     VkCommandBuffer*                obtainCommandBuffers(VkDevice device, 
-                                        CommandType type, CommandInstance instance, uint numBuffers);
+                                        CommandType type, Instance instance, uint numBuffers);
         
 private:
 };
 
+struct DescriptorPoolContext
+{
+    std::vector<DescriptorPool> dynamic;
+};
+
 struct ThreadContext
 {
-    std::vector<DescriptorPool> descriptorPool;
+    DescriptorPoolContext descriptorPoolContext;
     std::map<VulkanDevice::QueueProperties::Index, CommandPoolContext> commandPools;
     void initialize(VkDevice device, const VulkanDevice::QueueIndices& queueIndices);
     void release(VkDevice device);
@@ -77,24 +84,32 @@ struct FrameStream
     uint sizeBytes;
 };
 
+struct GlobalContext
+{
+    MutexGuard                                                      secondaryCommandBufferMutex;
+    std::map<CommandList::Id, VkCommandBuffer>                      secondaryCommandBufferMap;
+};
+
 struct Frame
 {
-    ArenaAllocator<R_KB(4), false, 0>                               scratch;
-    ArenaAllocator<R_KB(4), false, 0>                               frameMemory;
+    arena_allocator<R_KB(4), false, 0>                              scratch;
+    arena_allocator<R_KB(4), false, 0>                              frameMemory;
     FrameStream                                                     frameStream;
     std::map<U64, ThreadContext>                                    threadContexts;
     VkFence                                                         fence;
     VkSemaphore                                                     frameSemaphore;
-    MutexGuard                                                      secondaryCommandBufferMutex;
-    std::map<CommandList::Id, VkCommandBuffer>                      secondaryCommandBufferMap;
+    GlobalContext                                                   globalContext;
     void                                                            reset(VkDevice device);
 };
 
 struct StateTracker
 {
-    Frame& frame;
-    VkCommandBuffer commandbuffer;
-    CommandPoolContext& commandPoolContext;
+    GlobalContext&                      global;
+    VkCommandBuffer                     commandbuffer;
+    CommandPoolContext&                 commandPoolContext;
+    DescriptorPoolContext&              descriptorPoolContext;
+    const PipelineSystem&               pipelineSystem;
+    const DescriptorSetLayoutSystem&    descriptorSetLayoutSystem;
 };
 
 class VulkanCommandListEncoder
@@ -108,6 +123,16 @@ public:
     VkResult encode(const CommandStreamChunk& chunk, StateTracker& tracker);
     VkResult operator()(const CommandStreamChunk& chunk, StateTracker& tracker) { return encode(chunk, tracker); }
 private:
+    using CommandEncodeFn = void (VulkanCommandListEncoder::*)(const CommandStreamChunk&, UPtr, StateTracker&);
+
+    void encodeBegin(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeEnd(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeBarrierTransition(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeExecuteBundles(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeClearRenderTarget(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeBindRenderTargets(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeBindPipeline(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+
     void flushBarriers(StateTracker& tracker);
 
     void endRenderPass(StateTracker& tracker);
@@ -117,6 +142,7 @@ private:
 
     VkDevice m_device;
     Bool m_isInRenderPass;
+    PipelineOut m_currentPipeline;
 
     struct PipelineStage
     {

@@ -169,7 +169,7 @@ TEST(VulkanTest, CreateDevice)
     ASSERT_NE(frameProcessor, nullptr);
 
     int i = 0;
-    MemoryArena arena(R_MB(64));
+    memory_arena arena(R_MB(64));
     
     while (!window->shouldClose())
     {
@@ -200,11 +200,11 @@ TEST(VulkanTest, CreateDevice)
         commandlist0.reset();
         commandlist1.reset();
 
-        commandlist0.begin({ Primary, Dynamic });
+        commandlist0.begin({ CommandType_Primary, Instance_Dynamic });
 
         commandlist0.end();
 
-        commandlist1.begin({ Primary, Dynamic });
+        commandlist1.begin({ CommandType_Primary, Instance_Dynamic });
         commandlist1.transition(swapchain->currentBackbuffer(), ResourceState_RenderTarget);
         ResourceViewDescription desc = { };
         desc.type = ResourceViewType_RenderTarget;
@@ -219,7 +219,7 @@ TEST(VulkanTest, CreateDevice)
         f32 clearColor[4] = { 0.0f, 0.5f, 0.5f, 1.0f };
         commandlist1.clearRenderTarget(0, clearColor, { 0, 0, (f32)swapchain->currentBackbuffer()->getDescription().width, (f32)swapchain->currentBackbuffer()->getDescription().height });
         bundle.reset();
-        bundle.begin({ Bundle, Dynamic });
+        bundle.begin({ CommandType_Bundle, Instance_Dynamic });
         bundle.end();
         CommandList* bundles[] = { &bundle };
         commandlist1.executeBundles(bundles, 1);

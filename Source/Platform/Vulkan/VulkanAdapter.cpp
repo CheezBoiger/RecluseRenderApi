@@ -477,7 +477,7 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
         g_deviceMap[this].emplace(
             std::piecewise_construct,
             std::forward_as_tuple(device),
-            std::forward_as_tuple(this, device, indices));
+            std::forward_as_tuple(this, device, indices, description.enablePipelineCaching, description.pipelineCacheFilePath));
         return &g_deviceMap[this][device];
     }
     

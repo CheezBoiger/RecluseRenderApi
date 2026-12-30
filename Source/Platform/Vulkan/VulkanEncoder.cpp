@@ -13,223 +13,230 @@ namespace Recluse {
 namespace RenderApi {
 namespace Vulkan {
 
-typedef void (*CommandEncodeFn)(VulkanCommandListEncoder&, const CommandStreamChunk&, StateTracker&);
-
-std::array<CommandEncodeFn, CommandOpcode_Count> kInstructionTable = {
-    nullptr
-};
-
 VkResult VulkanCommandListEncoder::encode(const CommandStreamChunk& chunk, StateTracker& tracker)
 {
+    static const std::array<CommandEncodeFn, CommandOpcode_Count> instructionTable = []
+    {
+        std::array<CommandEncodeFn, CommandOpcode_Count> table = { };
+        table[CommandOpcode_Begin] = &VulkanCommandListEncoder::encodeBegin;
+        table[CommandOpcode_End] = &VulkanCommandListEncoder::encodeEnd;
+        table[CommandOpcode_BarrierTransition] = &VulkanCommandListEncoder::encodeBarrierTransition;
+        table[CommandOpcode_ExecuteBundles] = &VulkanCommandListEncoder::encodeExecuteBundles;
+        table[CommandOpcode_ClearRenderTarget] = &VulkanCommandListEncoder::encodeClearRenderTarget;
+        table[CommandOpcode_BindRenderTargets] = &VulkanCommandListEncoder::encodeBindRenderTargets;
+        table[CommandOpcode_BindPipeline] = &VulkanCommandListEncoder::encodeBindPipeline;
+        return table;
+    }();
+
     UPtr address = chunk.baseAddress;
     const UPtr endAddress = chunk.baseAddress + chunk.sizeBytes;
 
     while (address < endAddress)
     {
         CommandHeader* header = reinterpret_cast<CommandHeader*>(address);
-        switch (header->opcode)
+        const size_t opcode = static_cast<size_t>(header->opcode);
+        if (opcode < instructionTable.size() && instructionTable[opcode] != nullptr)
         {
-            case CommandOpcode_Begin:
-            {
-                VkCommandBufferBeginInfo beginInfo = { };
-                VkCommandBufferInheritanceInfo inheritanceInfo = { };
-                VkCommandBufferInheritanceRenderingInfo renderingInfo = { };
-                VkFormat formats[8] = { };
-
-                beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                beginInfo.flags = chunk.type == Dynamic ? VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT : 0;
-                if (chunk.type == Bundle)
-                {
-                    if (chunk.flags & CommandStreamChunk::Flag_InRenderPass)
-                    {
-                        beginInfo.flags |= VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
-                        inheritanceInfo.pNext = &renderingInfo;
-                        renderingInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO;
-                        BindRenderTargetsHeader* rtHeader = reinterpret_cast<BindRenderTargetsHeader*>(chunk.inheritanceDataAddress);
-                        renderingInfo.colorAttachmentCount = rtHeader->numRenderTargets;
-                        renderingInfo.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-                        ResourceView* views = reinterpret_cast<ResourceView*>(reinterpret_cast<UPtr>(rtHeader) + sizeof(BindRenderTargetsHeader));
-                        for (uint i = 0; i < rtHeader->numRenderTargets; ++i)
-                        {
-                            ResourceView view = views[i];
-                            Descriptor* descriptor = reinterpret_cast<Descriptor*>(view);
-                            formats[i] = Vulkan::getVulkanFormat(descriptor->format);
-                        }
-
-                        renderingInfo.pColorAttachmentFormats = formats;
-                        if (rtHeader->hasDepthStencil)
-                        {
-                            ResourceView depthStencilView = views[rtHeader->numRenderTargets];
-                            Descriptor* descriptor = reinterpret_cast<Descriptor*>(depthStencilView);
-                            renderingInfo.depthAttachmentFormat = Vulkan::getVulkanFormat(descriptor->format);
-                            renderingInfo.stencilAttachmentFormat = Vulkan::getVulkanFormat(descriptor->format);
-                        }
-                    }
-
-                    beginInfo.pInheritanceInfo = &inheritanceInfo;
-                    inheritanceInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
-                    // We need to inherit the render pass and framebuffer if we are in a render pass.
-                    // Since we use dynamic rendering, we can just set the render pass and framebuffer to null, 
-                    // but we will still need to provide the formats of the render targets and depth stencil if we are in a render pass.
-                    inheritanceInfo.renderPass = VK_NULL_HANDLE;
-                    inheritanceInfo.subpass = 0;
-                    inheritanceInfo.framebuffer = VK_NULL_HANDLE;
-                }
-                else
-                {
-                    beginInfo.pInheritanceInfo = nullptr;
-                }
-
-                vkBeginCommandBuffer(tracker.commandbuffer, &beginInfo);
-                break;
-            }
-            case CommandOpcode_End:
-            {
-                // End the render pass if we are in one.
-                endRenderPass(tracker);
-                // Flush barriers.
-                flushBarriers(tracker);
-                vkEndCommandBuffer(tracker.commandbuffer);
-                break;
-            }
-            case CommandOpcode_BarrierTransition:
-            {
-                R_ASSERT_FORMAT(chunk.type == Primary, "Barriers can only be executed on primary command lists! Command list id=%d", chunk.id);
-                if (chunk.type == Bundle)
-                {
-                    R_ERROR("Vulkan", "Bundles can not have barriers! Barriers must be executed on primary command lists!");
-                    break;
-                }
-
-                BarrierTransitionHeader* transitionHeader = (BarrierTransitionHeader*)(address + sizeof(CommandHeader));
-                const uint numTransitions = transitionHeader->numTransitions;
-                Transition* transitions = reinterpret_cast<Transition*>(reinterpret_cast<UPtr>(transitionHeader) + sizeof(BarrierTransitionHeader));
-                for (uint i = 0; i < numTransitions; ++ i)
-                {
-                    const Transition& transition = transitions[i];
-                    R_ASSERT_FORMAT(transition.oldState != transition.newState, "Transition states are the same! Old state: %d, New state: %d, ignoring...", transition.oldState, transition.newState);
-                    if (transition.oldState == transition.newState) continue;
-
-                    VulkanResource* nativeResource = static_cast<VulkanResource*>(transition.resource);
-
-                    if (nativeResource->isImage())
-                    {
-                        VkImage image = nativeResource->getAs<VkImage>();
-                        VkImageMemoryBarrier memoryBarrier = { };
-                        memoryBarrier.oldLayout = getImageLayout(transition.oldState);
-                        memoryBarrier.newLayout = getImageLayout(transition.newState);
-                        memoryBarrier.image = image;
-                        memoryBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                        memoryBarrier.srcAccessMask = getDesiredResourceStateAccessMask(transition.oldState);
-                        memoryBarrier.dstAccessMask = getDesiredResourceStateAccessMask(transition.newState);
-                        memoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;    
-                        memoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                        memoryBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-                        memoryBarrier.subresourceRange.baseArrayLayer = 0;
-                        memoryBarrier.subresourceRange.baseMipLevel = 0;
-                        memoryBarrier.subresourceRange.layerCount = 1;
-                        memoryBarrier.subresourceRange.levelCount = 1;
-
-                        VkPipelineStageFlags srcPipelineStage = getDestinationPipelineStage(memoryBarrier.srcAccessMask);
-                        VkPipelineStageFlags dstPipelineStage = getDestinationPipelineStage(memoryBarrier.dstAccessMask);
-
-                        barriers[{ srcPipelineStage, dstPipelineStage }].imageBarriers.push_back(memoryBarrier);
-                    }
-                    else
-                    {
-                        VkBuffer buffer = nativeResource->getAs<VkBuffer>();
-                        VkBufferMemoryBarrier memoryBarrier = { };
-                        memoryBarrier.sType                 = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                        memoryBarrier.srcAccessMask         = getDesiredResourceStateAccessMask(transition.oldState);
-                        memoryBarrier.dstAccessMask         = getDesiredResourceStateAccessMask(transition.newState);
-                        memoryBarrier.dstQueueFamilyIndex   = VK_QUEUE_FAMILY_IGNORED;
-                        memoryBarrier.srcQueueFamilyIndex   = VK_QUEUE_FAMILY_IGNORED;
-                        memoryBarrier.offset                = 0;
-                        memoryBarrier.size                  = VK_WHOLE_SIZE;
-                        memoryBarrier.buffer                = buffer;
-                        VkPipelineStageFlags srcPipelineStage = getDestinationPipelineStage(memoryBarrier.srcAccessMask);
-                        VkPipelineStageFlags dstPipelineStage = getDestinationPipelineStage(memoryBarrier.dstAccessMask);
-
-                        barriers[{ srcPipelineStage, dstPipelineStage }].bufferBarriers.push_back(memoryBarrier);
-                    }
-                }
-                break;
-            }
-            case CommandOpcode_ExecuteBundles:
-            {
-                BundlesHeader* bundlesHeader = (BundlesHeader*)(address + sizeof(CommandHeader));
-                const uint numBundles = bundlesHeader->numBundles;
-                CommandList** bundles = reinterpret_cast<CommandList**>(reinterpret_cast<UPtr>(bundlesHeader) + sizeof(BundlesHeader));
-
-                static VkCommandBuffer bundleBuffers[64] = { };
-                for (uint i = 0; i < numBundles; ++i)
-                {
-                    CommandList* bundleList = bundles[i];
-                    VkCommandBuffer secondary = nullptr;
-                    do {
-                        ScopedLock _lock(tracker.frame.secondaryCommandBufferMutex);
-                        auto it = tracker.frame.secondaryCommandBufferMap.find(bundleList->getId());
-                        if (it != tracker.frame.secondaryCommandBufferMap.end())
-                        {
-                            secondary = it->second;
-                        }
-                    } while (secondary == nullptr);
-                    bundleBuffers[i] = secondary;
-                }
-                vkCmdExecuteCommands(tracker.commandbuffer, numBundles, bundleBuffers);
-                break;
-            }
-            case CommandOpcode_ClearRenderTarget:
-            {
-                ClearRenderTargetHeader* clearHeader = (ClearRenderTargetHeader*)(address + sizeof(CommandHeader));
-
-                VkClearAttachment clearAttachment = { };
-                clearAttachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-                clearAttachment.colorAttachment = clearHeader->renderTargetIndex;
-                clearAttachment.clearValue.color.float32[0] = clearHeader->clearColor[0];
-                clearAttachment.clearValue.color.float32[1] = clearHeader->clearColor[1];
-                clearAttachment.clearValue.color.float32[2] = clearHeader->clearColor[2];   
-                clearAttachment.clearValue.color.float32[3] = clearHeader->clearColor[3];   
-
-                VkClearRect clearRect = { };
-                clearRect.baseArrayLayer = 0;
-                clearRect.layerCount = 1;
-                clearRect.rect.offset.x = clearHeader->rect.x;
-                clearRect.rect.offset.y = clearHeader->rect.y;
-                clearRect.rect.extent.width = clearHeader->rect.width;
-                clearRect.rect.extent.height = clearHeader->rect.height;
-
-                vkCmdClearAttachments(tracker.commandbuffer, 1, &clearAttachment, 1, &clearRect);
-                break;
-            }
-            case CommandOpcode_BindRenderTargets:
-            {
-                BindRenderTargetsHeader* renderTargetsHeader = (BindRenderTargetsHeader*)(address + sizeof(CommandHeader));
-
-                if (renderTargetsHeader->numRenderTargets == 0 && renderTargetsHeader->hasDepthStencil == 0)
-                {
-                    continue;
-                }
-
-                // end any existing render pass.
-                endRenderPass(tracker);
-                flushBarriers(tracker);
-                beginRenderPass(tracker, address);
-                break;
-            }
-            case CommandOpcode_BindResourceTable:
-                break;
-            case CommandOpcode_BindSamplerTable:
-                break;
-            default:
-                break;
+            (this->*instructionTable[opcode])(chunk, address, tracker);
         }
-        
+
         address += CommandHeader::packetSizeBytes(header);
     }
-    //printf("Encoded command list 0x%08x with %llu bytes.\n", tracker.commandbuffer, (unsigned long long)chunk.sizeBytes);
     return VK_SUCCESS;
+}
+
+void VulkanCommandListEncoder::encodeBegin(const CommandStreamChunk& chunk, UPtr, StateTracker& tracker)
+{
+    VkCommandBufferBeginInfo beginInfo = { };
+    VkCommandBufferInheritanceInfo inheritanceInfo = { };
+    VkCommandBufferInheritanceRenderingInfo renderingInfo = { };
+    VkFormat formats[8] = { };
+
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = chunk.type == Instance_Dynamic ? VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT : 0;
+    if (chunk.type == CommandType_Bundle)
+    {
+        if (chunk.flags & CommandStreamChunk::Flag_InRenderPass)
+        {
+            beginInfo.flags |= VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+            inheritanceInfo.pNext = &renderingInfo;
+            renderingInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO;
+            BindRenderTargetsHeader* rtHeader = reinterpret_cast<BindRenderTargetsHeader*>(chunk.inheritanceDataAddress);
+            renderingInfo.colorAttachmentCount = rtHeader->numRenderTargets;
+            renderingInfo.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+            ResourceView* views = reinterpret_cast<ResourceView*>(reinterpret_cast<UPtr>(rtHeader) + sizeof(BindRenderTargetsHeader));
+            for (uint i = 0; i < rtHeader->numRenderTargets; ++i)
+            {
+                ResourceView view = views[i];
+                Descriptor* descriptor = reinterpret_cast<Descriptor*>(view);
+                formats[i] = Vulkan::getVulkanFormat(descriptor->format);
+            }
+
+            renderingInfo.pColorAttachmentFormats = formats;
+            if (rtHeader->hasDepthStencil)
+            {
+                ResourceView depthStencilView = views[rtHeader->numRenderTargets];
+                Descriptor* descriptor = reinterpret_cast<Descriptor*>(depthStencilView);
+                renderingInfo.depthAttachmentFormat = Vulkan::getVulkanFormat(descriptor->format);
+                renderingInfo.stencilAttachmentFormat = Vulkan::getVulkanFormat(descriptor->format);
+            }
+        }
+
+        beginInfo.pInheritanceInfo = &inheritanceInfo;
+        inheritanceInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+        inheritanceInfo.renderPass = VK_NULL_HANDLE;
+        inheritanceInfo.subpass = 0;
+        inheritanceInfo.framebuffer = VK_NULL_HANDLE;
+    }
+    else
+    {
+        beginInfo.pInheritanceInfo = nullptr;
+    }
+
+    vkBeginCommandBuffer(tracker.commandbuffer, &beginInfo);
+}
+
+void VulkanCommandListEncoder::encodeEnd(const CommandStreamChunk&, UPtr, StateTracker& tracker)
+{
+    endRenderPass(tracker);
+    flushBarriers(tracker);
+    vkEndCommandBuffer(tracker.commandbuffer);
+}
+
+void VulkanCommandListEncoder::encodeBarrierTransition(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
+{
+    R_ASSERT_FORMAT(chunk.type == CommandType_Primary, "Barriers can only be executed on primary command lists! Command list id=%d", chunk.id);
+    if (chunk.type == CommandType_Bundle)
+    {
+        R_ERROR("Vulkan", "Bundles can not have barriers! Barriers must be executed on primary command lists!");
+        return;
+    }
+
+    BarrierTransitionHeader* transitionHeader = reinterpret_cast<BarrierTransitionHeader*>(address + sizeof(CommandHeader));
+    const uint numTransitions = transitionHeader->numTransitions;
+    Transition* transitions = reinterpret_cast<Transition*>(reinterpret_cast<UPtr>(transitionHeader) + sizeof(BarrierTransitionHeader));
+    for (uint i = 0; i < numTransitions; ++i)
+    {
+        const Transition& transition = transitions[i];
+        R_ASSERT_FORMAT(transition.oldState != transition.newState, "Transition states are the same! Old state: %d, New state: %d, ignoring...", transition.oldState, transition.newState);
+        if (transition.oldState == transition.newState) continue;
+
+        VulkanResource* nativeResource = static_cast<VulkanResource*>(transition.resource);
+        if (nativeResource->isImage())
+        {
+            VkImageMemoryBarrier memoryBarrier = { };
+            memoryBarrier.oldLayout = getImageLayout(transition.oldState);
+            memoryBarrier.newLayout = getImageLayout(transition.newState);
+            memoryBarrier.image = nativeResource->getAs<VkImage>();
+            memoryBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            memoryBarrier.srcAccessMask = getDesiredResourceStateAccessMask(transition.oldState);
+            memoryBarrier.dstAccessMask = getDesiredResourceStateAccessMask(transition.newState);
+            memoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            memoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            memoryBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            memoryBarrier.subresourceRange.baseArrayLayer = 0;
+            memoryBarrier.subresourceRange.baseMipLevel = 0;
+            memoryBarrier.subresourceRange.layerCount = 1;
+            memoryBarrier.subresourceRange.levelCount = 1;
+
+            VkPipelineStageFlags srcPipelineStage = getDestinationPipelineStage(memoryBarrier.srcAccessMask);
+            VkPipelineStageFlags dstPipelineStage = getDestinationPipelineStage(memoryBarrier.dstAccessMask);
+            barriers[{ srcPipelineStage, dstPipelineStage }].imageBarriers.push_back(memoryBarrier);
+        }
+        else
+        {
+            VkBufferMemoryBarrier memoryBarrier = { };
+            memoryBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            memoryBarrier.srcAccessMask = getDesiredResourceStateAccessMask(transition.oldState);
+            memoryBarrier.dstAccessMask = getDesiredResourceStateAccessMask(transition.newState);
+            memoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            memoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            memoryBarrier.offset = 0;
+            memoryBarrier.size = VK_WHOLE_SIZE;
+            memoryBarrier.buffer = nativeResource->getAs<VkBuffer>();
+            VkPipelineStageFlags srcPipelineStage = getDestinationPipelineStage(memoryBarrier.srcAccessMask);
+            VkPipelineStageFlags dstPipelineStage = getDestinationPipelineStage(memoryBarrier.dstAccessMask);
+            barriers[{ srcPipelineStage, dstPipelineStage }].bufferBarriers.push_back(memoryBarrier);
+        }
+    }
+}
+
+void VulkanCommandListEncoder::encodeExecuteBundles(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    BundlesHeader* bundlesHeader = reinterpret_cast<BundlesHeader*>(address + sizeof(CommandHeader));
+    const uint numBundles = bundlesHeader->numBundles;
+    CommandList** bundles = reinterpret_cast<CommandList**>(reinterpret_cast<UPtr>(bundlesHeader) + sizeof(BundlesHeader));
+
+    std::vector<VkCommandBuffer> bundleBuffers(numBundles);
+    for (uint i = 0; i < numBundles; ++i)
+    {
+        CommandList* bundleList = bundles[i];
+        VkCommandBuffer secondary = nullptr;
+        do 
+        {
+            // Check for secondary command buffer (bundle.) Bundle doesn't need to be finished recording, it just needs 
+            // to be allocated by the time the execution call is recorded on this primary command buffer, otherwise we wait 
+            // until it exists in the global context.
+            // Before we finally submit this command buffer, the frame processor will wait until all bundles have completed,
+            // so we should be safe by then.
+            ScopedLock _lock(tracker.global.secondaryCommandBufferMutex);
+            auto it = tracker.global.secondaryCommandBufferMap.find(bundleList->getId());
+            if (it != tracker.global.secondaryCommandBufferMap.end())
+            {
+                secondary = it->second;
+            }
+        } while (secondary == nullptr);
+        bundleBuffers[i] = secondary;
+    }
+    vkCmdExecuteCommands(tracker.commandbuffer, numBundles, bundleBuffers.data());
+}
+
+void VulkanCommandListEncoder::encodeClearRenderTarget(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    ClearRenderTargetHeader* clearHeader = reinterpret_cast<ClearRenderTargetHeader*>(address + sizeof(CommandHeader));
+
+    VkClearAttachment clearAttachment = { };
+    clearAttachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    clearAttachment.colorAttachment = clearHeader->renderTargetIndex;
+    clearAttachment.clearValue.color.float32[0] = clearHeader->clearColor[0];
+    clearAttachment.clearValue.color.float32[1] = clearHeader->clearColor[1];
+    clearAttachment.clearValue.color.float32[2] = clearHeader->clearColor[2];
+    clearAttachment.clearValue.color.float32[3] = clearHeader->clearColor[3];
+
+    VkClearRect clearRect = { };
+    clearRect.baseArrayLayer = 0;
+    clearRect.layerCount = 1;
+    clearRect.rect.offset.x = clearHeader->rect.x;
+    clearRect.rect.offset.y = clearHeader->rect.y;
+    clearRect.rect.extent.width = clearHeader->rect.width;
+    clearRect.rect.extent.height = clearHeader->rect.height;
+
+    vkCmdClearAttachments(tracker.commandbuffer, 1, &clearAttachment, 1, &clearRect);
+}
+
+void VulkanCommandListEncoder::encodeBindRenderTargets(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    BindRenderTargetsHeader* renderTargetsHeader = reinterpret_cast<BindRenderTargetsHeader*>(address + sizeof(CommandHeader));
+    if (renderTargetsHeader->numRenderTargets == 0 && renderTargetsHeader->hasDepthStencil == 0)
+    {
+        return;
+    }
+
+    endRenderPass(tracker);
+    flushBarriers(tracker);
+    beginRenderPass(tracker, address);
+}
+
+void VulkanCommandListEncoder::encodeBindPipeline(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
+{
+    BindPipelineCommand* pipelineCommand = reinterpret_cast<BindPipelineCommand*>(address + sizeof(CommandHeader));
+    const PipelineId id = pipelineCommand->pipeline;
+    PipelineOut pipelineOut = tracker.pipelineSystem.getPipeline(id);
+    R_ASSERT(pipelineOut.isValid());
+    vkCmdBindPipeline(tracker.commandbuffer, pipelineOut.bindPoint, pipelineOut.handle);
+    // Make sure we hold onto the pipeline we just bound.
+    m_currentPipeline = pipelineOut;
 }
 
 void VulkanCommandListEncoder::endRenderPass(StateTracker& tracker)

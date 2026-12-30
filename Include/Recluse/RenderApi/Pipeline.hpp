@@ -21,7 +21,8 @@ enum PipelineType
 
 struct DescriptorTableLayout 
 {
-    ResourceViewType type;
+    DescriptorType type;
+    ResourceViewDimension dimension;
     uint space;
     uint offset;
     uint numDescriptors;
@@ -30,8 +31,8 @@ struct DescriptorTableLayout
 struct Input
 {
     DescriptorTableLayout layouts[2] = { 
-        { ResourceViewType_ConstantBuffer, 0, 0, 1 },
-        { ResourceViewType_ShaderResource, 0, 0, 1 }
+        { DescriptorType_ConstantBuffer, ResourceViewDimension_Buffer, 0, 0, 1 },
+        { DescriptorType_ShaderResource, ResourceViewDimension_2D, 0, 0, 1 }
     };
 };
 
@@ -56,52 +57,70 @@ struct DescriptorLayout
 
 struct PipelineDescription
 {
-    PipelineDescription(PipelineType t = PipelineType_Graphics)
-        : type(t)
-        , layout({})
-        , graphics()
+    struct Data 
+    {
+        Data(PipelineType type = PipelineType_Graphics, const char* name = nullptr) 
+            : name(name)
+            , type(type)
+            , graphics() {}
+
+        const char* name;
+        PipelineType type;
+        union {
+            struct { 
+                ShaderDescription vs; 
+                ShaderDescription ds; 
+                ShaderDescription hs; 
+                ShaderDescription gs; 
+                ShaderDescription ps; 
+            } graphics;
+            struct { 
+                ShaderDescription cs; 
+            } compute;
+            struct {
+                ShaderDescription anyhit;
+                ShaderDescription closesthit;
+                ShaderDescription miss;
+                ShaderDescription intersection;
+            } raytrace;
+            struct {
+                ShaderDescription as;
+                ShaderDescription ms;
+                ShaderDescription ps;
+            } mesh;
+        };
+    };
+
+    PipelineDescription(PipelineType t = PipelineType_Graphics, const char* name = nullptr)
+        : layout({})
+        , info(t, name)
     { }
 
-    PipelineType type;
     DescriptorLayout layout;
-
-    union {
-        struct { 
-            ShaderDescription vs; 
-            ShaderDescription ds; 
-            ShaderDescription hs; 
-            ShaderDescription gs; 
-            ShaderDescription ps; 
-        } graphics;
-        struct { 
-            ShaderDescription cs; 
-        } compute;
-        struct {
-            ShaderDescription anyhit;
-            ShaderDescription closesthit;
-            ShaderDescription miss;
-            ShaderDescription intersection;
-        } raytrace;
-    };
+    Data info;
+    Bool allowCaching;
 };
 
 
 class Pipeline
 {
+    static const PipelineId kBadId = ~0;
 public:
+
     struct StreamChunk
     {
         std::vector<u8> bytecode;
     };
 
-    static const PipelineId kBadId = ~0;
-
     Pipeline(PipelineId id = kBadId) : m_id(id) { }
-    virtual ~Pipeline() { }
+    ~Pipeline() { }
 
     PipelineId getId() const { return m_id; }
 
-    virtual ResultCode cache(StreamChunk* chunk) = 0;
+    bool isValid() const { return m_id != kBadId; }
+
+    bool operator==(const Pipeline& other) const { return m_id == other.m_id; }
+    bool operator!=(const Pipeline& other) const { return m_id != other.m_id; }
 
 private:
     PipelineId m_id;

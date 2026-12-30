@@ -2,6 +2,10 @@
 #pragma once
 
 #include "VulkanCommon.hpp"
+#include <Recluse/RenderApi/Pipeline.hpp>
+
+#include <unordered_map>
+#include <tuple>
 
 namespace Recluse {
 namespace RenderApi {
@@ -22,6 +26,7 @@ typedef struct Descriptor
     template<typename Type>
     Type getAs() const { return reinterpret_cast<Type>(handle); }
 
+    static VkDescriptorType         resolveType(DescriptorType type, ResourceViewDimension dimension);
     static VkImageAspectFlags       resolveImageAspectFlags(VkFormat originalFormat, ResourceFormat requestedFormat);
 } Descriptor;
 
@@ -76,6 +81,32 @@ public:
 private:
     VkDescriptorPool m_pool;
     DescriptorPoolType m_type;
+};
+
+class DescriptorSetLayout
+{
+public:
+    typedef Hash64 Id;
+    static DescriptorSetLayout::Id makeHash(const VkDescriptorSetLayoutBinding* layoutBinds, uint numBinds);
+
+    struct Bind 
+    {
+        u16 type;
+        u16 binding;
+        u16 descriptorCount;
+    };
+};
+
+class DescriptorSetLayoutSystem
+{
+public:
+
+    DescriptorSetLayout::Id createSetLayout(VkDevice device, const VkDescriptorSetLayoutBinding* layoutBinds, uint numBinds);
+    ResultCode              release(VkDevice device);
+    VkDescriptorSetLayout   get(DescriptorSetLayout::Id id) const;
+
+private:
+    std::unordered_map<DescriptorSetLayout::Id, VkDescriptorSetLayout> m_layouts;
 };
 } // Vulkan
 } // RenderApi

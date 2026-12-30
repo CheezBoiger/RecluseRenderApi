@@ -56,7 +56,7 @@ void ThreadContext::reset(VkDevice device)
         poolIt.second.reset(device);
     }
 
-    for (auto& pool : descriptorPool)
+    for (auto& pool : descriptorPoolContext.dynamic)
     {
         pool.reset(device);
     }
@@ -64,12 +64,12 @@ void ThreadContext::reset(VkDevice device)
 
 void Frame::reset(VkDevice device)
 {
-    frameStream.baseAddress = frameMemory.getBaseAddress();
+    frameStream.baseAddress = frameMemory.get_base_address();
     frameStream.sizeBytes   = 0;
 
     frameMemory.clear();
     scratch.clear();
-    secondaryCommandBufferMap.clear();
+    globalContext.secondaryCommandBufferMap.clear();
 
     for (auto& it : threadContexts)
     {
@@ -218,20 +218,22 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
         VkCommandBuffer cmdBuffer = commandPoolContext.obtainCommandBuffer(device, chunk.type, chunk.instance);  
 
         VulkanCommandListEncoder encoder(device);
-        StateTracker tracker = { frame, cmdBuffer, commandPoolContext };
+        StateTracker tracker = { frame.globalContext, cmdBuffer, commandPoolContext, 
+            threadContext.descriptorPoolContext,
+            m_device->getPipelineSystem(), m_device->getLayoutSystem() };
         encoder(chunk, tracker);
 
         if (commandbufferOut)
             *commandbufferOut = cmdBuffer;
 
-        if (chunk.type == CommandType::Bundle)
+        if (chunk.type == CommandType_Bundle)
         {                
             // If it is a bundle, we need to store the command buffer in the frame's secondary command buffer map.
-            ScopedLock _lock(frame.secondaryCommandBufferMutex);
-            auto it = frame.secondaryCommandBufferMap.find(chunk.id);
-            if (it == frame.secondaryCommandBufferMap.end())
+            ScopedLock _lock(frame.globalContext.secondaryCommandBufferMutex);
+            auto it = frame.globalContext.secondaryCommandBufferMap.find(chunk.id);
+            if (it == frame.globalContext.secondaryCommandBufferMap.end())
             {
-                frame.secondaryCommandBufferMap[chunk.id] = cmdBuffer;
+                frame.globalContext.secondaryCommandBufferMap[chunk.id] = cmdBuffer;
             }
         }  
     };
@@ -255,7 +257,7 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
     for (uint i = 0; i < numLists; ++i)
     {
         const CommandStreamChunk& chunk = lists[i]->getPrimaryChunk();
-        if (chunk.type == CommandType::Primary)
+        if (chunk.type == CommandType_Primary)
             dataPacket.write<VkPipelineStageFlags>(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     }
 
@@ -424,19 +426,19 @@ ResultCode VulkanFrameProcess::signalFences(Fence* fences, uint numFences)
     return RecluseResult_NoImpl;
 }
 
-VkCommandBuffer* CommandPoolContext::obtainCommandBuffers(VkDevice device, CommandType type, CommandInstance instance, uint numBuffers)
+VkCommandBuffer* CommandPoolContext::obtainCommandBuffers(VkDevice device, CommandType type, Instance instance, uint numBuffers)
 {
     VkCommandBuffer* result = nullptr;
-    if (type == CommandType::Primary)
+    if (type == CommandType_Primary)
     {
-        if (instance == CommandInstance::Dynamic)
+        if (instance == Instance_Dynamic)
         {
             result = primary.obtainCommandBuffers(device, numBuffers, 2);
         } 
     }
-    else if (type == CommandType::Bundle)
+    else if (type == CommandType_Bundle)
     {
-        if (instance == Dynamic)
+        if (instance == Instance_Dynamic)
         {
             result = secondary.obtainCommandBuffers(device, numBuffers, 2);
         }
@@ -473,7 +475,7 @@ VkCommandBuffer* CommandPoolContext::CommandPool::obtainCommandBuffers(VkDevice 
     return buffers;
 }
 
-VkCommandBuffer CommandPoolContext::obtainCommandBuffer(VkDevice device, CommandType type, CommandInstance instance)
+VkCommandBuffer CommandPoolContext::obtainCommandBuffer(VkDevice device, CommandType type, Instance instance)
 {
     VkCommandBuffer cmdBuffer = nullptr;
     VkCommandBuffer* result = obtainCommandBuffers(device, type, instance, 1);
@@ -509,9 +511,11 @@ void CommandPoolContext::CommandPool::reset(VkDevice device)
     VkResult result = vkResetCommandPool(device, pool[PoolType_Dynamic], VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT);
     R_ASSERT(result == VK_SUCCESS);
     persistentCommandBuffers.update_tick();
+
     persistentCommandBuffers.check(1, 10, [&](CommandList::Id id, VkCommandBuffer buffer) {
+        R_VERBOSE("Vulkan", "Releasing persistent command buffer.");
         vkFreeCommandBuffers(device, pool[PoolType_Persistent], 1, &buffer);
-        });
+    });
 }
 
 void ThreadContext::initialize(VkDevice device, const VulkanDevice::QueueIndices& queueIndices)
@@ -540,8 +544,8 @@ void ThreadContext::initialize(VkDevice device, const VulkanDevice::QueueIndices
     description.numSamplers = 1000;
     description.numStorageBuffers = 1000;
     description.numStorageImages = 1000;
-    descriptorPool.push_back(DescriptorPool());
-    descriptorPool.back().initialize(device, description, DescriptorPoolType_Static);
+    descriptorPoolContext.dynamic.push_back(DescriptorPool());
+    descriptorPoolContext.dynamic.back().initialize(device, description, DescriptorPoolType_Static);
 }
 
 void ThreadContext::release(VkDevice device)
@@ -552,11 +556,11 @@ void ThreadContext::release(VkDevice device)
     }
     commandPools.clear();
 
-    for (auto& pool : descriptorPool)
+    for (auto& pool : descriptorPoolContext.dynamic)
     {
         pool.release(device);
     }
-    descriptorPool.clear();
+    descriptorPoolContext.dynamic.clear();
 }
 } // Vulkan
 } // RenderApi
