@@ -7,6 +7,8 @@ find_package(Vulkan REQUIRED)
 
 set(RECLUSE_TEST_FILES 
 	${CMAKE_CURRENT_SOURCE_DIR}/Vulkan/VulkanTest.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/Vulkan/VulkanHdrTest.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/Vulkan/VulkanDiagnosticsTest.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/Vulkan/VulkanAccelerationInputTest.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/AccelerationStructureCommandTest.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/CommandListTest.cpp)

@@ -52,7 +52,8 @@ public:
         const QueueIndices& indices = { }, 
         Bool enablePipelineCaching = false, 
         const char* pipelineCacheFilePath = nullptr,
-        Bool enableRayTracing = false);
+        Bool enableRayTracing = false,
+        Bool enableHdrMetadata = false);
 
     ~VulkanDevice();
 
@@ -76,6 +77,9 @@ public:
     virtual SamplerId       createSampler(const SamplerDescription& description) override;
     virtual ResultCode      freeSampler(SamplerId sampler) override;
     virtual Fence           createFence() override;
+
+    ResultCode querySwapchainCapabilities(WindowHandle window, Swapchain::Capabilities& capabilities,
+        ResourceUsageFlags usage = ResourceUsage_RenderTarget) override;
 
     // Create a swapchain for presentation. Requires a created queue for this.
     virtual Swapchain*      createSwapchain(const Swapchain::Description& description) override;
@@ -107,7 +111,7 @@ public:
     VkDevice                get() const { return m_device; }
 
     VulkanAdapter*          getAdapter() const { return m_adapter; }
-    
+
     void                    release();
 
     VkQueue                 queryQueue(CommandQueueType queueType);
@@ -140,6 +144,10 @@ public:
     void storePersistentDescriptorSets(PersistentDescriptorKey key, DescriptorPool&& pool, std::vector<VkDescriptorSet>&& sets) const;
 
 private:
+    friend class VulkanSwapchain;
+    PFN_vkSetHdrMetadataEXT getSetHdrMetadata() const { return m_setHdrMetadata; }
+    uint32_t graphicsQueueFamily() const { return m_queueIndices.graphics.familyIndex; }
+
     // Records and submits a one-off command buffer, then waits for the GPU to finish it.
     ResultCode              submitImmediate(const std::function<bool(VkCommandBuffer)>& record);
 
@@ -147,6 +155,7 @@ private:
     VkDevice                m_device;
     VulkanAdapter*          m_adapter;
     Bool                    m_enableRayTracing;
+    PFN_vkSetHdrMetadataEXT  m_setHdrMetadata = nullptr;
 
     // Individual FamilyInfo Maps.
     QueueIndices            m_queueIndices;

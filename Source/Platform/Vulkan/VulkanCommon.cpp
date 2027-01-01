@@ -9,6 +9,10 @@ VkFormat getVulkanFormat(ResourceFormat format)
 {
     switch (format) 
     {
+        case ResourceFormat_R10G10B10A2_Unorm:
+            return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        case ResourceFormat_B10G10R10A2_Unorm:
+            return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
         case ResourceFormat_B8G8R8A8_Srgb:
             return VK_FORMAT_B8G8R8A8_SRGB;
         case ResourceFormat_R8G8B8A8_Unorm:
@@ -73,6 +77,10 @@ ResourceFormat getResourceFormat(VkFormat format)
 {
     switch (format)
     {
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            return ResourceFormat_R10G10B10A2_Unorm;
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+            return ResourceFormat_B10G10R10A2_Unorm;
         case VK_FORMAT_R8G8B8A8_UNORM:
             return ResourceFormat_R8G8B8A8_Unorm;
         case VK_FORMAT_R16G16B16A16_SFLOAT:
@@ -137,6 +145,9 @@ uint getElementSizeBytes(VkFormat format)
 {
     switch (format)
     {
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+            return 4;
         case VK_FORMAT_R8G8B8A8_UNORM:
         case VK_FORMAT_B8G8R8A8_SRGB:
         case VK_FORMAT_B8G8R8A8_UNORM:

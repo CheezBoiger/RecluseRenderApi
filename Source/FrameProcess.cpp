@@ -8,6 +8,13 @@
 namespace Recluse {
 namespace RenderApi {
 
+ResultCode Device::querySwapchainCapabilities(WindowHandle, Swapchain::Capabilities& capabilities, ResourceUsageFlags)
+{
+    capabilities = {};
+    R_ERROR("RenderApi", "Swapchain capability queries are not supported by this backend.");
+    return RecluseResult_NoImpl;
+}
+
 AccelerationStructure* Device::createAccelerationStructure(const AccelerationStructureDescription&)
 {
     R_ERROR("RenderApi", "Acceleration structures are not supported by this backend.");

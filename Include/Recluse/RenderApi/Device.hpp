@@ -119,6 +119,12 @@ public:
 
     virtual Fence           createFence() = 0;
 
+    // Query current window capabilities without creating a swapchain. Empty formats
+    // means no renderable presentation pairs; errors clear the output and are reported.
+    // Requery after display/settings changes; creation can still fail if capabilities change.
+    virtual RecluseRenderApi_PUBLIC_API ResultCode querySwapchainCapabilities(WindowHandle window,
+        Swapchain::Capabilities& capabilities, ResourceUsageFlags usage = ResourceUsage_RenderTarget);
+
     // Create a swapchain for presentation. Requires a created queue for this.
     virtual Swapchain*      createSwapchain(const Swapchain::Description& description) = 0;
 

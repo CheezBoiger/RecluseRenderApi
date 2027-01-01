@@ -9,6 +9,7 @@
 
 #include <vector>
 #include <tuple>
+#include <algorithm>
 
 namespace Recluse {
 namespace RenderApi {
@@ -17,12 +18,20 @@ namespace Vulkan {
 static std::map<VulkanContext*, std::map<VkPhysicalDevice, VulkanAdapter>> m_adapterMap;
 static uint kContextCounter = 0;
 
-VKAPI_ATTR VkBool32 VKAPI_CALL cbDebugCallback(
+VKAPI_ATTR VkBool32 VKAPI_CALL VulkanContext::debugCallback(
     VkDebugUtilsMessageSeverityFlagBitsEXT      severity,
     VkDebugUtilsMessageTypeFlagsEXT             messageTypes,
     const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData,
     void*                                       pUserData)
 {
+    auto* context = static_cast<VulkanContext*>(pUserData);
+    if (context && context->m_diagnosticCallback)
+    {
+        const auto level = severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? DiagnosticSeverity::Error :
+            severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT ? DiagnosticSeverity::Warning : DiagnosticSeverity::Info;
+        context->m_diagnosticCallback(level, pCallbackData->pMessageIdName ? pCallbackData->pMessageIdName : "",
+            pCallbackData->pMessage ? pCallbackData->pMessage : "", context->m_diagnosticUserData);
+    }
     if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
     {
         R_ERROR("Vulkan", "%s: %s", pCallbackData->pMessageIdName, pCallbackData->pMessage);
@@ -107,6 +116,7 @@ static std::vector<const char*> enumerateAndCheckExtensions(const Context::Descr
 {
     std::vector<const char*> extensionOptions {
         VK_KHR_SURFACE_EXTENSION_NAME,
+        VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME,
 #if defined(RECLUSE_WINDOWS)
         VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
 #endif
@@ -119,7 +129,7 @@ static std::vector<const char*> enumerateAndCheckExtensions(const Context::Descr
         extensionOptions.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
     }
 
-    if (description.enableDebugMarkers || description.enableValidation)
+    if (description.enableDebugMarkers || description.enableValidation || description.diagnosticCallback)
     {
         // debug_utils is the modern updated extension debug handler over (debug_report and debug_marker)
         // Should only be enabled if 1.0 is used.
@@ -204,8 +214,16 @@ void VulkanContext::initialize(const Description& description)
     applicationInfo.applicationVersion          = VK_MAKE_VERSION(0, 1, 0);
     applicationInfo.engineVersion               = VK_MAKE_VERSION(0, 1, 0);
 
+    m_diagnosticCallback = description.diagnosticCallback;
+    m_diagnosticUserData = description.diagnosticUserData;
     std::vector<const char*> layers             = enumerateAndCheckLayers(description);
+    m_validationEnabled = description.enableValidation && std::find_if(layers.begin(), layers.end(),
+        [](const char* name) { return strcmp(name, "VK_LAYER_KHRONOS_validation") == 0; }) != layers.end();
+    if (description.enableValidation && !m_validationEnabled)
+        R_WARN("Vulkan", "Requested validation layer is unavailable.");
     std::vector<const char*> extensions         = enumerateAndCheckExtensions(description, getApiVersion());
+    m_extendedColorSpaces = std::find_if(extensions.begin(), extensions.end(),
+        [](const char* name) { return strcmp(name, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0; }) != extensions.end();
     
     instanceCreateInfo.sType                    = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     instanceCreateInfo.pApplicationInfo         = &applicationInfo;
@@ -214,6 +232,20 @@ void VulkanContext::initialize(const Description& description)
     instanceCreateInfo.enabledExtensionCount    = extensions.size();
     instanceCreateInfo.ppEnabledExtensionNames  = extensions.data();
     instanceCreateInfo.flags                    = 0;
+    VkDebugUtilsMessengerCreateInfoEXT diagnostics = {};
+    const bool debugUtilsEnabled = std::find_if(extensions.begin(), extensions.end(),
+        [](const char* name) { return strcmp(name, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0; }) != extensions.end();
+    if (debugUtilsEnabled && (description.enableValidation || m_diagnosticCallback))
+    {
+        diagnostics.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+        diagnostics.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT |
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT;
+        diagnostics.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+            VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
+        diagnostics.pfnUserCallback = debugCallback;
+        diagnostics.pUserData = this;
+        instanceCreateInfo.pNext = &diagnostics;
+    }
     
     VkResult result = vkCreateInstance(&instanceCreateInfo, nullptr, &m_instance);
     if (result != VK_SUCCESS)
@@ -227,10 +259,16 @@ void VulkanContext::initialize(const Description& description)
         VkResult result = vkEnumeratePhysicalDevices(m_instance, &m_totalPhysicalDevices, nullptr);
         R_ASSERT(result == VK_SUCCESS);
 
-        queryCallbacks();
+        if (debugUtilsEnabled)
+            queryCallbacks();
 
-        if (description.enableValidation)
-            registerValidationCallback();
+        if (description.enableValidation || m_diagnosticCallback)
+        {
+            if (debugUtilsEnabled)
+                registerValidationCallback();
+            else
+                R_WARN("Vulkan", "Requested diagnostic delivery is unavailable.");
+        }
     }
 }
 
@@ -247,8 +285,11 @@ void VulkanContext::registerValidationCallback()
 {
     if (m_vulkanApiVersion >= VK_API_VERSION_1_1)
     {
-        R_ASSERT(pfnCreateDebugUtilsMessengerEXT != VK_NULL_HANDLE);
-        R_ASSERT(pfnDestroyDebugUtilsMessengerEXT != VK_NULL_HANDLE);
+        if (!pfnCreateDebugUtilsMessengerEXT || !pfnDestroyDebugUtilsMessengerEXT)
+        {
+            R_WARN("Vulkan", "Debug diagnostics are unavailable.");
+            return;
+        }
         VkDebugUtilsMessengerCreateInfoEXT createInfo = { };
         createInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
         createInfo.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT 
@@ -257,12 +298,10 @@ void VulkanContext::registerValidationCallback()
         createInfo.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT 
             | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT
             | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
-        createInfo.pfnUserCallback = cbDebugCallback;
-        createInfo.pUserData = nullptr;
+        createInfo.pfnUserCallback = debugCallback;
+        createInfo.pUserData = this;
 
         VkResult result = pfnCreateDebugUtilsMessengerEXT(m_instance, &createInfo, nullptr, &m_debugMessenger);
-        R_ASSERT(result == VK_SUCCESS);
-
         if (result != VK_SUCCESS)
         {
             R_ERROR("Vulkan", "Debug messenger failed to register! Validation can not be done!");            
@@ -383,7 +422,7 @@ VkSurfaceKHR VulkanContext::makeSurface(WindowHandle handle)
         ci.hinstance = GetModuleHandle(NULL);
         ci.hwnd = (HWND)handle;
         ci.pNext = nullptr;
-        VkResult result = vkCreateWin32SurfaceKHR(m_instance, &ci, nullptr, &surface);
+        result = vkCreateWin32SurfaceKHR(m_instance, &ci, nullptr, &surface);
 #elif defined(RECLUSE_LINUX)
         // No impl, yet...
 #else
@@ -392,6 +431,8 @@ VkSurfaceKHR VulkanContext::makeSurface(WindowHandle handle)
         // Store it once finished.
         if (result == VK_SUCCESS)
             m_surfaceMap.insert(std::make_pair(handle, surface));
+        else
+            R_ERROR("Vulkan", "Failed to create window surface (VkResult %d).", result);
     }
     else
     {

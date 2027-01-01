@@ -29,12 +29,14 @@ public:
     ResultCode      freeAdapter(Adapter* adapter) override;
 
     Bool            isValid() const override;
+    Bool            isValidationEnabled() const override { return m_validationEnabled && m_debugMessenger != VK_NULL_HANDLE; }
 
     uint32_t        getApiVersion() const { return m_vulkanApiVersion; }
     uint32_t        getApiVersionMajor() const { return VK_VERSION_MAJOR(m_vulkanApiVersion); }
     uint32_t        getApiVersionMinor() const { return VK_VERSION_MINOR(m_vulkanApiVersion); }
     uint32_t        getApiVersionPatch() const { return VK_VERSION_PATCH(m_vulkanApiVersion); }
     VkInstance      getInstance() const { return m_instance; }
+    bool            supportsExtendedColorSpaces() const { return m_extendedColorSpaces; }
 
     VkSurfaceKHR    makeSurface(WindowHandle handle);
 
@@ -42,6 +44,8 @@ private:
 
     void            queryCallbacks();
     void            registerValidationCallback();
+    static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+        VkDebugUtilsMessageTypeFlagsEXT messageTypes, const VkDebugUtilsMessengerCallbackDataEXT* data, void* userData);
     void            unregisterValidationCallback();
     void            cleanUpSurfaces();
 
@@ -49,6 +53,10 @@ private:
     VkInstance                          m_instance;
     uint32_t                            m_totalPhysicalDevices;
     uint32_t                            m_vulkanApiVersion;
+    bool                                m_extendedColorSpaces = false;
+    bool                                m_validationEnabled = false;
+    DiagnosticCallback                  m_diagnosticCallback = nullptr;
+    void*                               m_diagnosticUserData = nullptr;
 
     VkDebugUtilsMessengerEXT            m_debugMessenger;
     PFN_vkCreateDebugUtilsMessengerEXT  pfnCreateDebugUtilsMessengerEXT;

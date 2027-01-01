@@ -3,6 +3,7 @@
 #include "VulkanSwapchain.hpp"
 #include "VulkanContext.hpp"
 #include "VulkanFrameProcess.hpp"
+#include "VulkanHdr.hpp"
 
 #include <Recluse/Messaging.hpp>
 #include <Recluse/Utility.hpp>
@@ -158,7 +159,8 @@ VulkanDevice::VulkanDevice(VulkanAdapter* adapter, VkDevice device,
     const QueueIndices& queueIndices, 
     Bool enablePipelineCaching, 
     const char* pipelineCacheFilePath,
-    Bool enableRayTracing)
+    Bool enableRayTracing,
+    Bool enableHdrMetadata)
     : m_device(device)
     , m_adapter(adapter)
     , m_enableRayTracing(enableRayTracing)
@@ -169,6 +171,13 @@ VulkanDevice::VulkanDevice(VulkanAdapter* adapter, VkDevice device,
     , m_pipelineSystem(adapter, device, enablePipelineCaching, pipelineCacheFilePath)
 {
     R_ASSERT(m_device != VK_NULL_HANDLE);
+    if (enableHdrMetadata)
+    {
+        m_setHdrMetadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(
+            vkGetDeviceProcAddr(m_device, "vkSetHdrMetadataEXT"));
+        if (!m_setHdrMetadata)
+            R_ERROR("Vulkan", "Enabled HDR metadata extension has no entry point.");
+    }
 
     if (m_adapter)
     {
@@ -988,9 +997,39 @@ Pipeline VulkanDevice::createPipeline(const PipelineDescription& description)
     return pipeline;
 }
 
+ResultCode VulkanDevice::querySwapchainCapabilities(WindowHandle window, Swapchain::Capabilities& capabilities,
+    ResourceUsageFlags usage)
+{
+    capabilities = {};
+    if (!window || !m_graphicsQueue)
+    {
+        R_ERROR("Vulkan", "Swapchain capability query requires a window and a graphics queue.");
+        return RecluseResult_InvalidArgs;
+    }
+    auto* context = getAdapter()->getContext();
+    const VkSurfaceKHR surface = context->makeSurface(window);
+    if (!surface)
+    {
+        R_ERROR("Vulkan", "Swapchain capability query could not create a surface.");
+        return RecluseResult_Failed;
+    }
+    return querySurfaceCapabilities(m_adapter->get(), surface, graphicsQueueFamily(),
+        context->supportsExtendedColorSpaces(), m_setHdrMetadata != nullptr, usage, capabilities);
+}
+
 Swapchain* VulkanDevice::createSwapchain(const Swapchain::Description& description)
 {
+    if (!description.windowHandle || !m_graphicsQueue)
+    {
+        R_ERROR("Vulkan", "Swapchain creation requires a window and a graphics queue.");
+        return nullptr;
+    }
     VkSurfaceKHR surface = getAdapter()->getContext()->makeSurface(description.windowHandle);
+    if (!surface)
+    {
+        R_ERROR("Vulkan", "Swapchain surface is unavailable.");
+        return nullptr;
+    }
     auto it = m_swapchainMap.find(surface);
     if (it == m_swapchainMap.end())
     {
@@ -998,8 +1037,17 @@ Swapchain* VulkanDevice::createSwapchain(const Swapchain::Description& descripti
             std::piecewise_construct,
             std::forward_as_tuple(surface),
             std::forward_as_tuple(this, surface, description));
-        return &m_swapchainMap[surface];
+        auto created = m_swapchainMap.find(surface);
+        if (!created->second.isValid())
+        {
+            created->second.release();
+            m_swapchainMap.erase(created);
+            R_ERROR("Vulkan", "Failed to initialize swapchain.");
+            return nullptr;
+        }
+        return &created->second;
     }
+    R_ERROR("Vulkan", "A swapchain already exists for this surface.");
     return nullptr;
 }
 

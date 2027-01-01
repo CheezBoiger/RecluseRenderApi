@@ -139,7 +139,7 @@ ResourceView VulkanResource::asView(const ResourceViewDescription& description)
             return 0;
         }
     }
-    else if (isImage() && m_memoryAllocation.isValid())
+    else if (isImage())
     {
         const ResourceUsageFlags requiredUsage =
             description.type == ResourceViewType_ShaderResource ? ResourceUsage_ShaderResource :

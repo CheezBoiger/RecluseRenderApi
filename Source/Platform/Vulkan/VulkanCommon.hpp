@@ -6,6 +6,7 @@
 #include <Recluse/Types.hpp>
 
 #include <Recluse/RenderApi/Common.hpp>
+#include <RecluseRenderApi_exports.hpp>
 
 #if defined(RECLUSE_WINDOWS)
     #define VK_USE_PLATFORM_WIN32_KHR 1
@@ -23,9 +24,9 @@ namespace Recluse {
 namespace RenderApi {
 namespace Vulkan {
 
-extern VkFormat                 getVulkanFormat(ResourceFormat format);
-extern uint                     getElementSizeBytes(VkFormat format);
-extern ResourceFormat           getResourceFormat(VkFormat format);
+RecluseRenderApi_PUBLIC_API VkFormat getVulkanFormat(ResourceFormat format);
+RecluseRenderApi_PUBLIC_API uint getElementSizeBytes(VkFormat format);
+RecluseRenderApi_PUBLIC_API ResourceFormat getResourceFormat(VkFormat format);
 extern VkImageLayout            getImageLayout(ResourceState state);
 extern VkImageViewType          getViewTypeFromDimension(ResourceViewDimension dimension);
 extern VkImageAspectFlags       getImageAspectFlags(VkFormat format);

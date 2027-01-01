@@ -18,6 +18,11 @@ class Adapter;
 class RecluseRenderApi_PUBLIC_API Context : public IApiObject
 {
 public:
+    enum class DiagnosticSeverity { Info, Warning, Error };
+    // Message strings are borrowed for the duration of the callback. Callbacks may
+    // run concurrently; they must not throw or reenter the rendering API.
+    using DiagnosticCallback = void (*)(DiagnosticSeverity severity, const char* messageId,
+        const char* message, void* userData);
 
     struct Description
     {
@@ -27,11 +32,16 @@ public:
         Bool32          enableDebugMarkers     : 1;
         Bool32          enableApiDump          : 1;
         Bool32          reserved               : 29;
+        DiagnosticCallback diagnosticCallback = nullptr;
+        // Must remain valid until Context::free completes.
+        void* diagnosticUserData = nullptr;
     };
 
     Context(Api api, uint id) : m_api(api), m_id(id) {}
 
     virtual Bool        isValid() const override { return false; }
+    // True only when backend validation and diagnostic delivery are active.
+    virtual Bool        isValidationEnabled() const { return false; }
 
     // Create an instance of a context with the given api, returns nullptr if the instance doesn't exist, or not supported.
     static Context*     create(Api api, const Description& description = Description());

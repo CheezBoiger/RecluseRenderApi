@@ -350,3 +350,117 @@ Keep a swapchain alive until all frames referring to it have been submitted.
 If a GPU queue submission or required end-of-frame encoding fails, resource-state
 tracking may already reflect commands that did not execute. The device rejects
 further frame encoding and submission; destroy and recreate it.
+
+## HDR output
+
+HDR discovery, format selection, and metadata validation use the backend-neutral
+`Device` and `Swapchain` APIs. No native surface, extension entry point, or backend
+cast is required by applications:
+
+```cpp
+Swapchain::Capabilities capabilities;
+ResultCode result = device->querySwapchainCapabilities(window->getNativeHandle(), capabilities);
+if (result == RecluseResult_Ok) {
+    // capabilities.formats contains renderable ResourceFormat/ColorSpace pairs.
+    // capabilities.supportsHdrMetadata indicates HDR10 metadata availability.
+}
+```
+
+Pass the intended resource usage as the optional third argument to query the same
+format constraints used at creation. An empty list means no renderable output
+pairs; query errors clear the result. Query again after display or HDR-setting
+changes. The query does not reserve capabilities: creation can still fail.
+Unsupported backends return an explicit error rather than claiming HDR support.
+
+`Swapchain::selectSurfaceFormat` applies the shared strict/opt-in fallback policy
+without creating a swapchain. `Swapchain::isHdrFormatPair`, `isSdrFormatPair`, and
+`validateHdrMetadata` are pure backend-independent helpers. After creation,
+`swapchain->supportsHdrMetadata()` reports support for its *actual* output mode;
+`setHdrMetadata` submits through the backend. Vulkan-specific discovery and
+conversion remain implementation details; only Vulkan mapping/diagnostics adapter
+tests need native APIs.
+
+Context diagnostics are also backend-neutral. Set `Context::Description::enableValidation`
+and supply `diagnosticCallback` plus `diagnosticUserData` when creating the context.
+The callback receives `Context::DiagnosticSeverity`, a message ID, and message text.
+Check `context->isValidationEnabled()` before claiming validated execution: requesting
+validation does not guarantee the layer or diagnostic delivery is available.
+Callbacks may run concurrently, must not throw or reenter the render API, and must
+copy any strings they retain. Callback state must outlive `Context::free`, including
+startup/shutdown diagnostics. Standard backend logging is preserved. A callback
+may also receive diagnostics without validation enabled. HDR tests use this interface;
+Vulkan owns layer checks, messenger creation, and severity translation internally.
+Future backends can deliver their debug-layer diagnostics through the same callback.
+
+Currently the implemented backend is Vulkan. HDR presentation requires Windows HDR enabled, a capable monitor and driver, and
+an advertised Vulkan surface format/color-space pair. `VK_EXT_swapchain_colorspace`
+is enabled when available; `VK_EXT_hdr_metadata` is optional and independent of
+presentation support. Texture-format support alone does not establish that a
+monitor supports HDR. This is Vulkan output support, not automatic tone mapping,
+OS HDR switching, or Direct3D12 HDR support.
+
+A zero-initialized description with `ColorSpace_Unknown` retains SDR behavior.
+Request HDR explicitly and check creation, then use the *actual* description for
+pipeline attachment formats and output encoding:
+
+```cpp
+Swapchain::Description desc = {};
+desc.renderWidth = width; desc.renderHeight = height;
+desc.numFrames = 2; desc.windowHandle = window->getNativeHandle();
+desc.presentMode = Swapchain::PresentMode_VSync;
+desc.format = ResourceFormat_R10G10B10A2_Unorm;
+desc.colorSpace = ColorSpace_Hdr10;
+desc.allowSdrFallback = false; // strict by default
+Swapchain* swapchain = device->createSwapchain(desc);
+if (!swapchain) { /* requested pair unavailable or creation failed */ }
+else {
+    auto actual = swapchain->getDescription();
+    // Select shader encoding and pipeline color attachment format from actual.
+}
+```
+
+HDR10 requires a packed `R10G10B10A2_Unorm` or `B10G10R10A2_Unorm`
+attachment and BT.2020 primaries encoded with ST.2084/PQ. scRGB uses
+`ResourceFormat_R16G16B16A16_Float`, linear extended sRGB/Rec.709 primaries,
+and the Windows convention that 1.0 corresponds to 80 nits. SDR uses the
+sRGB nonlinear presentation color space: sRGB attachments encode linear shader
+output in hardware, whereas UNORM attachments need shader-side sRGB encoding.
+An unsupported explicit HDR pair fails by default. Set `allowSdrFallback` to
+opt into a warning and a negotiated SDR pair; no automatic HDR10/scRGB
+substitution occurs. Inspect `getDescription()` after creation and rebuild,
+including after fallback or a monitor change.
+Rebuild also handles same-size format/color-space changes and recreates image
+views; obtain new backbuffer views and compatible pipelines afterward. It waits
+for the device and releases the old swapchain before recreation. If recreation
+fails, the swapchain is invalid; retry rebuild or free it rather than rendering
+with its previous images. Keep the desired HDR description for explicit rebuilds;
+internal out-of-date rebuilds retain the original HDR request even after fallback.
+
+For HDR10, `Swapchain::HdrMetadata` specifies CIE xy chromaticities for red,
+green, blue and white, mastering minimum and maximum luminance, MaxCLL and
+MaxFALL; luminance values are in nits (cd/m^2). `setHdrMetadata` returns a
+failure for invalid metadata, an unsupported extension, or a non-HDR10
+swapchain. Metadata is optional and does not replace correct pixel encoding;
+check its result. Accepted metadata is reapplied on HDR10 recreation.
+
+`Test\Vulkan\HdrOutput.frag` demonstrates output from **absolute luminance**
+linear Rec.709 RGB (in nits): it converts to BT.2020 and PQ for HDR10, or divides
+by 80 for scRGB. The application must perform any exposure and tone mapping
+before this step, including choosing an appropriate display peak. To regenerate
+the checked-in shader arrays with the Vulkan SDK, run from the repository root:
+
+```powershell
+& "$env:VULKAN_SDK\Bin\glslangValidator.exe" -V --target-env vulkan1.2 -x Test\Vulkan\HdrOutput.vert -o Test\Vulkan\HdrOutputVert.inc
+& "$env:VULKAN_SDK\Bin\glslangValidator.exe" -V --target-env vulkan1.2 -x Test\Vulkan\HdrOutput.frag -o Test\Vulkan\HdrOutputFrag.inc
+```
+
+With `ENABLE_TESTS=ON`, build `RecluseRenderApiTest` and run, for example:
+
+```powershell
+cmake --build Local --config Debug --target RecluseRenderApiTest
+& .\Local\Test\Debug\RecluseRenderApiTest.exe --gtest_filter="Hdr*.*:VulkanHdr*.*:VulkanPipelineTest.CreatesViewsForEverySwapchainImage"
+```
+
+The tests exercise deterministic policy and metadata validation, offscreen GPU
+readback against a CPU encoding reference, and advertised HDR presentation.
+A display-dependent skip is not evidence that HDR presentation was validated.

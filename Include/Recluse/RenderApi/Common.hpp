@@ -94,11 +94,16 @@ enum ResourceFormat
     ResourceFormat_BC4_Unorm,
     ResourceFormat_BC5_Unorm,
     ResourceFormat_BC7_Unorm,
+    ResourceFormat_R10G10B10A2_Unorm,
+    ResourceFormat_B10G10R10A2_Unorm,
 };
 
 enum ColorSpace
 {
-    ColorSpace_Unknown,
+    ColorSpace_Unknown, // Legacy default: SDR sRGB nonlinear presentation.
+    ColorSpace_Srgb,
+    ColorSpace_Hdr10,   // BT.2020 primaries and ST.2084 (PQ), packed RGB10A2 UNORM.
+    ColorSpace_ScRgb,   // Extended linear sRGB, RGBA16 float; 1.0 corresponds to 80 nits.
 };
 
 

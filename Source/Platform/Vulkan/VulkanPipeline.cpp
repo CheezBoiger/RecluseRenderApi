@@ -187,6 +187,36 @@ PipelineId PipelineSystem::createPipeline(VkDevice device, VkPhysicalDevice phys
     PipelineLayout* layout = nullptr;
     VkPipeline pipeline = VK_NULL_HANDLE;
 
+    const auto supportsColorAttachments = [&](const ResourceFormat* formats, uint count, const BlendState* blend) {
+        if (count > 8)
+            return false;
+        for (uint i = 0; i < count; ++i)
+        {
+            const VkFormat format = getVulkanFormat(formats[i]);
+            if (format == VK_FORMAT_UNDEFINED)
+                return false;
+            VkFormatProperties properties = {};
+            vkGetPhysicalDeviceFormatProperties(physicalDevice, format, &properties);
+            VkFormatFeatureFlags required = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+            if (blend && blend->attachments[i].blendEnable)
+                required |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+            if ((properties.optimalTilingFeatures & required) != required)
+                return false;
+        }
+        return true;
+    };
+    const auto& info = description.pipelineDesc->info;
+    if ((info.type == PipelineType_Graphics &&
+         !supportsColorAttachments(info.graphics.colorAttachmentFormats, info.graphics.numColorAttachments,
+             info.graphics.blendState)) ||
+        (info.type == PipelineType_Mesh &&
+         !supportsColorAttachments(info.mesh.colorAttachmentFormats, info.mesh.numColorAttachments,
+             info.mesh.blendState)))
+    {
+        R_ERROR("Vulkan", "Pipeline color attachment format or blending is unsupported.");
+        return id;
+    }
+
     pipelineLayoutId.push_back(description.numLayouts);
     for (uint i = 0; i < description.numLayouts; ++i)
     {

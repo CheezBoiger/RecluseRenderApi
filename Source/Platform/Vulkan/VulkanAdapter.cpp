@@ -249,6 +249,7 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
             (VK_KHR_MAINTENANCE1_EXTENSION_NAME, SupportGraph::Extension::Device)
             (VK_KHR_STORAGE_BUFFER_STORAGE_CLASS_EXTENSION_NAME, SupportGraph::Extension::Device)
             (VK_KHR_SWAPCHAIN_EXTENSION_NAME, SupportGraph::Extension::Device)
+            (VK_EXT_HDR_METADATA_EXTENSION_NAME, SupportGraph::Extension::Device)
             (VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, SupportGraph::Extension::Instance)
 
             (VK_KHR_MAINTENANCE_7_EXTENSION_NAME, SupportGraph::Extension::Device)
@@ -257,6 +258,8 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
 
         // Graph link dependencies
         graph
+            (VK_EXT_HDR_METADATA_EXTENSION_NAME, {
+                { VK_KHR_SWAPCHAIN_EXTENSION_NAME, true } })
             (VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, { 
                 { VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, true } })
 
@@ -328,6 +331,7 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
         initialExt.push_back(VK_KHR_MAINTENANCE1_EXTENSION_NAME);
         initialExt.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
         initialExt.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+        initialExt.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
         initialExt.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
         initialExt.push_back(VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
 
@@ -518,7 +522,8 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
             std::piecewise_construct,
             std::forward_as_tuple(device),
             std::forward_as_tuple(this, device, indices, description.enablePipelineCaching,
-                description.pipelineCacheFilePath, description.enableRayTracing));
+                description.pipelineCacheFilePath, description.enableRayTracing,
+                findSupportDeviceExtension(VK_EXT_HDR_METADATA_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size())));
         return &g_deviceMap[this][device];
     }
     
