@@ -55,8 +55,44 @@ storage 2D images, and separate samplers. Transition images to the appropriate
 resource state before use; binding descriptors does not perform transitions.
 Buffers can use device-local or coherent host-visible memory. Initial buffer
 data requires host-visible memory. Textures currently have one mip level and
-cannot be initialized or read back through the resource API. Cubic filtering,
+are initialized and read back by copying through buffers. Cubic filtering,
 anisotropic sampling, and several image dimensions are not yet supported.
+
+## Vulkan memory
+
+Buffers and images are suballocated from shared `VkDeviceMemory` blocks, which
+keeps applications well below `maxMemoryAllocationCount`. Each memory type has
+separate buffer and image blocks, managed by the RecluseFramework buddy
+allocator (256 MB for GPU-only memory, 64 MB for host-visible memory, smaller
+for small heaps). Large resources, and those for which the driver asks for it,
+get a dedicated allocation. Buddy allocation rounds sizes up to a power of two.
+Host-visible blocks stay persistently mapped.
+
+`freeResource` may be called during rendering and does not stall. The resource
+is destroyed once every frame begun before the call has finished on the GPU.
+It can still be used while encoding those frames, but not in later ones.
+
+For data that lives for a single frame, the Vulkan backend provides
+`VulkanFrameProcess::allocateTransient`, a linear allocator over mapped buffers
+which is reset when the frame slot is reused. It returns a native `VkBuffer` and
+offset, and is not yet exposed through the renderer API.
+
+## Copying resources
+
+To fill device-only buffers and textures, create a buffer with
+`ResourceMemoryUsage_Staging`, write to it, and copy from it. `copyResource`
+copies buffer to buffer, image to image (same size and format), or between a
+buffer and an image, with tightly packed image data. `copyBuffer` copies a byte
+range. Combined depth-stencil and swapchain images are not supported.
+
+- `Device::copyBuffer` and `Device::copyResource` need no command list, handle
+  resource states, and wait for the GPU, which suits loading. The resources must
+  not be in use by the GPU or by frames which are still to be processed. Do not
+  call them while another thread waits for the device to become idle.
+- `CommandList::copyBuffer` and `CommandList::copyResource` copy during a frame
+  without stalling. Transition the source to `ResourceState_CopySource` and the
+  destination to `ResourceState_CopyDestination` first, and keep the staging
+  buffer until the frame is processed (`freeResource` already defers destruction).
 
 For indexed drawing, create buffers with `ResourceUsage_VertexBuffer` and
 `ResourceUsage_IndexBuffer`, bind them with `bindVertexBuffer` and
@@ -65,12 +101,30 @@ For indexed drawing, create buffers with `ResourceUsage_VertexBuffer` and
 GPU use finish. Set vertex input attributes in the graphics pipeline and apply
 resource-state transitions where required.
 
+For Vulkan ray generation, enable ray tracing on the device, bind a ray-tracing
+pipeline and its resource tables, transition resources, and call `dispatchRays` on
+a compute-capable queue. The pipeline owns a shader binding table with one raygen
+record and optional single miss and hit records matching its shader description.
+Keep the pipeline and referenced resources alive until GPU use completes. Acceleration
+structure creation and binding, multiple shader records, and callable shaders are not
+currently exposed by the renderer API.
+
 The `VulkanPipelineTest.RotatingIndexedBox` test displays a depth-tested rotating box for
 three seconds and checks indexed draws and depth occlusion with offscreen GPU readback. Run
 it with `RecluseRenderApiTest.exe --gtest_filter=VulkanPipelineTest.RotatingIndexedBox`.
-It requires Vulkan and a working window system. Vulkan depth-stencil clears must be
-recorded in a primary command list after binding the depth-stencil attachment; clears
-in render-pass-continuation bundles are not supported.
+The `VulkanPipelineTest.RotatingMeshBox` variant uses a task (amplification) shader,
+mesh shader, and `dispatchMesh` instead of indexed drawing, and performs the same
+readback and depth checks. It requires `VK_EXT_mesh_shader` with both task and mesh
+shader support; unsupported devices skip the test. `VulkanPipelineTest.RotatingRayTracedBox`
+uses a Vulkan ray-generation pipeline to intersect the box analytically, verifies hit,
+miss, nearest-face and rotation results by readback, and displays the result. The ray
+shader uses no acceleration structure or hit/miss shaders. The test records
+`dispatchRays` through the render API; Vulkan owns the shader binding table with the
+pipeline. The test waits for GPU work between frames for simplicity, not as a real-time rendering
+pattern. It requires Vulkan ray tracing pipeline support. All three tests require a working
+window system and Vulkan validation. Vulkan depth-stencil clears must be recorded in
+a primary command list after binding the depth-stencil attachment; clears in
+render-pass-continuation bundles are not supported.
 
 For independently owned immutable tables, create a `PersistentResourceTable`
 or `PersistentSamplerTable` from a layout handle and the ordered entries, then
@@ -91,8 +145,9 @@ live in command-list storage; the `Instance_Static` flag does **not** create an
 independently owned persistent table. Frame resources are recycled after every
 submission belonging to that frame has completed, including submissions to
 different queues. Applications must not reset a command list
-while it is being encoded, or destroy a referenced resource or sampler before
-encoding has finished. Resource and sampler destruction waits for GPU work.
+while it is being encoded, or destroy a referenced sampler before
+encoding has finished. Sampler destruction waits for GPU work. Resource
+destruction does not wait: see [Vulkan memory](#vulkan-memory).
 Submit each frame handle with `processFrame` in recording order before reusing
 its frame slot or freeing its frame process, and do not retain a handle after
 the slot is recycled.

@@ -63,8 +63,6 @@ VulkanResource::~VulkanResource()
 
 void VulkanResource::releaseOwned()
 {
-    if (m_mappedBase)
-        vkUnmapMemory(m_device, m_ownedMemory);
     for (const auto& it : m_views)
     {
         if (isImage())
@@ -75,48 +73,38 @@ void VulkanResource::releaseOwned()
     }
     m_views.clear();
     m_constantBufferViews.clear();
-    if (m_ownedMemory)
+    if (m_memoryAllocation.isValid())
     {
         if (isBuffer())
             vkDestroyBuffer(m_device, getAs<VkBuffer>(), nullptr);
         else if (isImage())
             vkDestroyImage(m_device, getAs<VkImage>(), nullptr);
-        vkFreeMemory(m_device, m_ownedMemory, nullptr);
+        m_allocator->free(m_memoryAllocation);
     }
-    m_ownedMemory = VK_NULL_HANDLE;
-    m_mappedBase = nullptr;
     m_mappedPointer = nullptr;
 }
 
 void* VulkanResource::map(const MapRange& range)
 {
-    if (!isBuffer() || !m_hostVisible || !m_ownedMemory || m_mappedBase ||
+    if (!isBuffer() || !m_hostVisible || !m_memoryAllocation.mappedData || m_mappedPointer ||
         range.offset > m_description.width ||
         range.sizeBytes == 0 || range.sizeBytes > m_description.width - range.offset)
     {
         R_ERROR("Vulkan", "Invalid resource mapping request.");
         return nullptr;
     }
-    VkResult result = vkMapMemory(m_device, m_ownedMemory, 0, VK_WHOLE_SIZE, 0, &m_mappedBase);
-    if (result != VK_SUCCESS)
-    {
-        R_ERROR("Vulkan", "Failed to map resource memory (VkResult %d).", result);
-        m_mappedBase = nullptr;
-        return nullptr;
-    }
-    m_mappedPointer = static_cast<char*>(m_mappedBase) + range.offset;
+    // Memory blocks are persistently mapped by the allocator.
+    m_mappedPointer = static_cast<char*>(m_memoryAllocation.mappedData) + range.offset;
     return m_mappedPointer;
 }
 
 ResultCode VulkanResource::unmap(const void* ptr, const MapRange& range)
 {
-    if (!m_mappedBase || ptr != m_mappedPointer)
+    if (!m_mappedPointer || ptr != m_mappedPointer)
     {
         R_ERROR("Vulkan", "Invalid resource unmap request.");
         return RecluseResult_InvalidArgs;
     }
-    vkUnmapMemory(m_device, m_ownedMemory);
-    m_mappedBase = nullptr;
     m_mappedPointer = nullptr;
     return RecluseResult_Ok;
 }
@@ -151,7 +139,7 @@ ResourceView VulkanResource::asView(const ResourceViewDescription& description)
             return 0;
         }
     }
-    else if (isImage() && m_ownedMemory)
+    else if (isImage() && m_memoryAllocation.isValid())
     {
         const ResourceUsageFlags requiredUsage =
             description.type == ResourceViewType_ShaderResource ? ResourceUsage_ShaderResource :
@@ -321,17 +309,15 @@ uint VulkanResource::makeResourceId()
         , m_handle(other.m_handle)
         , m_views(std::move(other.m_views))
         , m_constantBufferViews(std::move(other.m_constantBufferViews))
-        , m_ownedMemory(other.m_ownedMemory)
+        , m_allocator(other.m_allocator)
         , m_hostVisible(other.m_hostVisible)
-        , m_mappedBase(other.m_mappedBase)
         , m_mappedPointer(other.m_mappedPointer)
     {
         for (auto& view : m_views)
             view.second.resource = this;
         for (auto& view : m_constantBufferViews)
             view.second.resource = this;
-        other.m_ownedMemory = VK_NULL_HANDLE;
-        other.m_mappedBase = nullptr;
+        other.m_allocator = nullptr;
         other.m_mappedPointer = nullptr;
         other.m_device = VK_NULL_HANDLE;
         other.m_type = None;
@@ -357,16 +343,14 @@ uint VulkanResource::makeResourceId()
             m_handle = other.m_handle;
             m_views = std::move(other.m_views);
             m_constantBufferViews = std::move(other.m_constantBufferViews);
-            m_ownedMemory = other.m_ownedMemory;
+            m_allocator = other.m_allocator;
             m_hostVisible = other.m_hostVisible;
-            m_mappedBase = other.m_mappedBase;
             m_mappedPointer = other.m_mappedPointer;
             for (auto& view : m_views)
                 view.second.resource = this;
             for (auto& view : m_constantBufferViews)
                 view.second.resource = this;
-            other.m_ownedMemory = VK_NULL_HANDLE;
-            other.m_mappedBase = nullptr;
+            other.m_allocator = nullptr;
             other.m_mappedPointer = nullptr;
             other.m_device = VK_NULL_HANDLE;
             other.m_type = None;

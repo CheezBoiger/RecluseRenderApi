@@ -87,6 +87,7 @@ struct FrameStream
     std::vector<VkFence> submittedFences;
     bool processed = false;
     bool awaitingProcessing = false;
+    U64 serial = 0;
 };
 
 struct GlobalContext
@@ -103,6 +104,7 @@ struct Frame
     std::map<U64, ThreadContext>                                    threadContexts;
     VkSemaphore                                                     frameSemaphore;
     GlobalContext                                                   globalContext;
+    TransientAllocator                                              transient;
     void                                                            reset(VkDevice device);
 };
 
@@ -115,6 +117,8 @@ struct StateTracker
     const PipelineSystem&               pipelineSystem;
     const DescriptorSetLayoutSystem&    descriptorSetLayoutSystem;
     const VulkanDevice&                 device;
+    uint                                queueFamilyIndex;
+    U64                                 frameSerial;
 };
 
 class VulkanCommandListEncoder
@@ -143,6 +147,8 @@ private:
     void encodeBindPersistentResourceTable(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeBindPersistentSamplerTable(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeDispatch(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeDispatchMesh(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeDispatchRays(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeDraw(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeDrawIndexed(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeBindVertexBuffer(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
@@ -150,6 +156,10 @@ private:
     void encodeSetViewport(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeSetScissor(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
 
+    void encodeCopyBuffer(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeCopyResource(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+
+    bool prepareCopy(const CommandStreamChunk& chunk, StateTracker& tracker, Resource* destination, Resource* source);
     void flushBarriers(StateTracker& tracker);
     bool bindDescriptors(StateTracker& tracker);
 
@@ -240,6 +250,9 @@ public:
     bool                        ownsFrame(FrameHandle handle) const;
     bool                        hasUnprocessedFrames() const;
 
+    // Host visible memory which is only valid for the active frame. Thread safe.
+    virtual TransientAllocation allocateTransient(VkDeviceSize sizeBytes, VkDeviceSize alignment);
+
 private:
 
     uint currentFrameIndex() const { return m_currentFrameIndex; }
@@ -259,6 +272,7 @@ private:
     VulkanDevice::QueueIndices          m_queueIndices;
     VulkanSwapchain*                    m_swapchainRef;
     bool                                m_frameReady = false;
+    std::mutex                          m_transientMutex;
     std::unique_ptr<memory_arena>       m_emptyFrameArena;
     std::unique_ptr<CommandList>        m_emptyFrameList;
 };

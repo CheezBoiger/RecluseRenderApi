@@ -83,7 +83,8 @@ public:
 
     virtual FrameProcess*   createFrameProcess(const FrameProcess::Description& description = { }) = 0;
     // Vulkan supports buffers and single-mip 2D textures. Initial data currently
-    // requires a host-visible buffer; texture uploads are not yet implemented.
+    // requires a host-visible buffer; fill textures and device-only buffers by copying
+    // from a staging buffer (copyResource).
     virtual Resource*       createResource(const Resource::Description& description, void* pInitialData = nullptr, uint initialSizeBytes = 0) = 0;
     virtual Pipeline        createPipeline(const PipelineDescription& description) = 0;
 
@@ -121,6 +122,16 @@ public:
     // The caller must wait for CPU-side command encoding to finish before freeing.
     virtual ResultCode      freeResource(Resource* resource) = 0;
     
+    // Immediate copies, which need no command list and return once the GPU has finished, so
+    // staging resources can be freed right away. Resource states are handled internally; see
+    // CommandList::copyResource for the supported combinations. The resources must not be in use
+    // by the GPU or by submitted frames that are still to be processed. During a frame, prefer
+    // the CommandList copies, which do not stall.
+    // Do not call while another thread is waiting for the device to become idle.
+    virtual ResultCode      copyBuffer(Resource* destination, Resource* source, U64 sizeBytes = 0,
+        U64 destinationOffset = 0, U64 sourceOffset = 0) = 0;
+    virtual ResultCode      copyResource(Resource* destination, Resource* source) = 0;
+
     virtual ResultCode      processFrame(FrameHandle frame) = 0;
     
 };

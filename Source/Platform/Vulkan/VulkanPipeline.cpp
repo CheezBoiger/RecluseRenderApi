@@ -113,7 +113,91 @@ Bool PipelineSystem::destroyPipeline(VkDevice device, PipelineId id)
     return false;
 }
 
-PipelineId PipelineSystem::createPipeline(VkDevice device, const Description& description, Bool cache)
+static bool createRayShaderTable(VkDevice device, VkPhysicalDevice physical, const PipelineDescription::Data& desc, PipelineData& data)
+{
+    const auto getHandles = reinterpret_cast<PFN_vkGetRayTracingShaderGroupHandlesKHR>(vkGetDeviceProcAddr(device, "vkGetRayTracingShaderGroupHandlesKHR"));
+    const auto getAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(vkGetDeviceProcAddr(device, "vkGetBufferDeviceAddress"));
+    if (!getHandles || !getAddress) return false;
+    VkPhysicalDeviceRayTracingPipelinePropertiesKHR rayProperties = {};
+    rayProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 properties = {};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &rayProperties;
+    vkGetPhysicalDeviceProperties2(physical, &properties);
+    const VkDeviceSize alignment = rayProperties.shaderGroupBaseAlignment;
+    const VkDeviceSize handleAlignment = rayProperties.shaderGroupHandleAlignment;
+    if (!alignment || !handleAlignment || !rayProperties.shaderGroupHandleSize) return false;
+    const VkDeviceSize stride = (rayProperties.shaderGroupHandleSize + handleAlignment - 1) / handleAlignment * handleAlignment;
+    const VkDeviceSize spacing = (stride + alignment - 1) / alignment * alignment;
+    if (stride > rayProperties.maxShaderGroupStride) return false;
+    const bool hasMiss = desc.raytrace.miss.byteCode != nullptr;
+    const bool hasHit = desc.raytrace.closesthit.byteCode || desc.raytrace.anyhit.byteCode || desc.raytrace.intersection.byteCode;
+    const uint32_t count = 1u + uint32_t(hasMiss) + uint32_t(hasHit);
+    std::vector<unsigned char> handles(size_t(count) * rayProperties.shaderGroupHandleSize);
+    if (getHandles(device, data.pipeline, 0, count, handles.size(), handles.data()) != VK_SUCCESS) return false;
+    VkBufferCreateInfo buffer = {};
+    buffer.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer.size = spacing * (count - 1) + stride + alignment - 1;
+    buffer.usage = VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    uint32_t familyCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
+    std::vector<uint32_t> computeFamilies;
+    for (uint32_t i = 0; i < familyCount; ++i)
+        if (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) computeFamilies.push_back(i);
+    buffer.sharingMode = computeFamilies.size() > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+    if (computeFamilies.size() > 1)
+    {
+        buffer.queueFamilyIndexCount = static_cast<uint32_t>(computeFamilies.size());
+        buffer.pQueueFamilyIndices = computeFamilies.data();
+    }
+    if (vkCreateBuffer(device, &buffer, nullptr, &data.shaderTable) != VK_SUCCESS) return false;
+    VkMemoryRequirements requirements = {};
+    vkGetBufferMemoryRequirements(device, data.shaderTable, &requirements);
+    VkPhysicalDeviceMemoryProperties memory = {};
+    vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+    uint32_t memoryType = memory.memoryTypeCount;
+    for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+    {
+        const VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if ((requirements.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & required) == required)
+        {
+            memoryType = i;
+            break;
+        }
+    }
+    if (memoryType == memory.memoryTypeCount) return false;
+    VkMemoryAllocateFlagsInfo flags = {};
+    flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo allocation = {};
+    allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocation.pNext = &flags;
+    allocation.allocationSize = requirements.size;
+    allocation.memoryTypeIndex = memoryType;
+    if (vkAllocateMemory(device, &allocation, nullptr, &data.shaderTableMemory) != VK_SUCCESS ||
+        vkBindBufferMemory(device, data.shaderTable, data.shaderTableMemory, 0) != VK_SUCCESS) return false;
+    VkBufferDeviceAddressInfo addressInfo = {};
+    addressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    addressInfo.buffer = data.shaderTable;
+    const VkDeviceAddress address = getAddress(device, &addressInfo);
+    if (!address) return false;
+    const VkDeviceSize offset = (alignment - address % alignment) % alignment;
+    void* mapped = nullptr;
+    if (vkMapMemory(device, data.shaderTableMemory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < count; ++i)
+        std::memcpy(static_cast<unsigned char*>(mapped) + offset + i * spacing,
+            handles.data() + size_t(i) * rayProperties.shaderGroupHandleSize, rayProperties.shaderGroupHandleSize);
+    vkUnmapMemory(device, data.shaderTableMemory);
+    uint32_t index = 0;
+    data.raygen = {address + offset + spacing * index++, stride, stride};
+    if (hasMiss) data.miss = {address + offset + spacing * index++, stride, stride};
+    if (hasHit) data.hit = {address + offset + spacing * index++, stride, stride};
+    return true;
+}
+
+PipelineId PipelineSystem::createPipeline(VkDevice device, VkPhysicalDevice physicalDevice, const Description& description, Bool cache)
 {
     PipelineId id(~PipelineId(0));
     PipelineLayout::Id pipelineLayoutId;
@@ -169,15 +253,24 @@ PipelineId PipelineSystem::createPipeline(VkDevice device, const Description& de
             break;
         default: break;
     }
+    PipelineData pipelineData = {};
+    pipelineData.pipeline = pipeline;
+    pipelineData.bindPoint = resolveBindPoint(description.pipelineDesc->info.type);
+    pipelineData.type = description.pipelineDesc->info.type;
+    pipelineData.hasTaskShader = pipelineData.type == PipelineType_Mesh && description.pipelineDesc->info.mesh.as.byteCode != nullptr;
+    pipelineData.layoutId = pipelineLayoutId;
+    pipelineData.layout = layout;
+    if (pipeline && pipelineData.type == PipelineType_RayTrace &&
+        !createRayShaderTable(device, physicalDevice, description.pipelineDesc->info, pipelineData))
+    {
+        R_ERROR("Vulkan", "Failed to create ray tracing shader binding table.");
+        pipelineData.release(device);
+        pipeline = VK_NULL_HANDLE;
+    }
     if (pipeline)
     {
         static PipelineId counter = 0;
         id = ++counter;
-        PipelineData pipelineData = { };
-        pipelineData.pipeline = pipeline;
-        pipelineData.bindPoint = resolveBindPoint(description.pipelineDesc->info.type);
-        pipelineData.layoutId = pipelineLayoutId;
-        pipelineData.layout = layout;
         m_pipelines.insert(std::make_pair(id, std::move(pipelineData)));
     }
     else if (m_pipelineLayouts[pipelineLayoutId].release() == 0)

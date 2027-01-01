@@ -159,6 +159,12 @@ VulkanDevice::VulkanDevice(VulkanAdapter* adapter, VkDevice device,
 {
     R_ASSERT(m_device != VK_NULL_HANDLE);
 
+    if (m_adapter)
+    {
+        m_allocator.initialize(m_device, m_adapter->getMemoryProperties(),
+            VulkanAdapter::gatherProperties(m_adapter->get()).limits.maxMemoryAllocationCount);
+    }
+
     if (m_queueIndices.graphics.familyIndex != VulkanDevice::QueueProperties::kBadIndex)
     {
         vkGetDeviceQueue(m_device, m_queueIndices.graphics.familyIndex, m_queueIndices.graphics.queueIndex, &m_graphicsQueue);
@@ -204,6 +210,11 @@ void VulkanDevice::release()
         for (Resource* resource : m_resourceMap)
             delete resource;
         m_resourceMap.clear();
+        for (const RetiredResource& retired : m_retiredResources)
+            delete retired.resource;
+        m_retiredResources.clear();
+        m_trackedFrames.clear();
+        m_allocator.release();
         for (const auto& sampler : m_samplers)
             vkDestroySampler(m_device, sampler.second, nullptr);
         m_samplers.clear();
@@ -221,19 +232,10 @@ void VulkanDevice::release()
 Resource* VulkanDevice::createResource(const Resource::Description& description,
     void* pInitialData, uint initialSizeBytes)
 {
-    // TODO: this will be reworked to allow suballocation of resources from a single memory allocation.
-    // For now, we will create a single resource per allocation.
     const uint resourceId = VulkanResource::makeResourceId();
     if (resourceId == ResourceId::kBadId)
         return nullptr;
-    std::vector<uint32_t> familyIndices;
-    for (uint32_t family : {m_queueIndices.graphics.familyIndex, m_queueIndices.compute.familyIndex,
-        m_queueIndices.copy.familyIndex})
-    {
-        if (family != QueueProperties::kBadIndex &&
-            std::find(familyIndices.begin(), familyIndices.end(), family) == familyIndices.end())
-            familyIndices.push_back(family);
-    }
+    const std::vector<uint32_t> familyIndices = getQueueFamilyIndices();
     if (description.type == ResourceType_Texture2D)
     {
         const VkFormat format = getVulkanFormat(description.format);
@@ -287,49 +289,25 @@ Resource* VulkanDevice::createResource(const Resource::Description& description,
             R_ERROR("Vulkan", "Failed to create image (VkResult %d).", result);
             return nullptr;
         }
-        VkMemoryRequirements requirements = {};
-        vkGetImageMemoryRequirements(m_device, image, &requirements);
-        const VkPhysicalDeviceMemoryProperties properties = m_adapter->getMemoryProperties();
-        uint32_t memoryType = properties.memoryTypeCount;
-        for (uint32_t i = 0; i < properties.memoryTypeCount; ++i)
+        Allocation allocation;
+        result = m_allocator.allocateImage(image, description.memoryUsage, allocation);
+        if (result != VK_SUCCESS)
         {
-            if ((requirements.memoryTypeBits & (1u << i)) &&
-                (properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-            {
-                memoryType = i;
-                break;
-            }
+            // Memory held by finished frames may not have been reclaimed yet.
+            collectRetiredResources();
+            result = m_allocator.allocateImage(image, description.memoryUsage, allocation);
         }
-        if (memoryType == properties.memoryTypeCount)
-        {
-            R_ERROR("Vulkan", "No compatible image memory type.");
-            vkDestroyImage(m_device, image, nullptr);
-            return nullptr;
-        }
-        VkMemoryAllocateInfo allocationInfo = {};
-        allocationInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocationInfo.allocationSize = requirements.size;
-        allocationInfo.memoryTypeIndex = memoryType;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        result = vkAllocateMemory(m_device, &allocationInfo, nullptr, &memory);
         if (result != VK_SUCCESS)
         {
             R_ERROR("Vulkan", "Failed to allocate image memory (VkResult %d).", result);
             vkDestroyImage(m_device, image, nullptr);
             return nullptr;
         }
-        result = vkBindImageMemory(m_device, image, memory, 0);
-        if (result != VK_SUCCESS)
-        {
-            R_ERROR("Vulkan", "Failed to bind image memory (VkResult %d).", result);
-            vkDestroyImage(m_device, image, nullptr);
-            vkFreeMemory(m_device, memory, nullptr);
-            return nullptr;
-        }
         VulkanResource* resource = new VulkanResource(m_device, image, { resourceId });
         resource->setDescription(description);
         resource->setInitialResourceState(ResourceState_Undefined);
-        resource->adoptMemory(memory, false);
+        resource->adoptMemory(&m_allocator, allocation, false);
+        std::lock_guard<std::mutex> lock(m_resourceMutex);
         m_resourceMap.insert(resource);
         return resource;
     }
@@ -382,51 +360,22 @@ Resource* VulkanDevice::createResource(const Resource::Description& description,
         R_ERROR("Vulkan", "Failed to create buffer (VkResult %d).", result);
         return nullptr;
     }
-    VkMemoryRequirements requirements = {};
-    vkGetBufferMemoryRequirements(m_device, buffer, &requirements);
-    const VkPhysicalDeviceMemoryProperties properties = m_adapter->getMemoryProperties();
-    const VkMemoryPropertyFlags required = hostVisible
-        ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-        : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    uint32_t memoryType = properties.memoryTypeCount;
-    for (uint32_t i = 0; i < properties.memoryTypeCount; ++i)
+    Allocation allocation;
+    result = m_allocator.allocateBuffer(buffer, description.memoryUsage, allocation);
+    if (result != VK_SUCCESS)
     {
-        if ((requirements.memoryTypeBits & (1u << i)) &&
-            (properties.memoryTypes[i].propertyFlags & required) == required)
-        {
-            memoryType = i;
-            break;
-        }
+        collectRetiredResources();
+        result = m_allocator.allocateBuffer(buffer, description.memoryUsage, allocation);
     }
-    if (memoryType == properties.memoryTypeCount)
-    {
-        R_ERROR("Vulkan", "No compatible buffer memory type.");
-        vkDestroyBuffer(m_device, buffer, nullptr);
-        return nullptr;
-    }
-    VkMemoryAllocateInfo allocationInfo = {};
-    allocationInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    allocationInfo.allocationSize = requirements.size;
-    allocationInfo.memoryTypeIndex = memoryType;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    result = vkAllocateMemory(m_device, &allocationInfo, nullptr, &memory);
     if (result != VK_SUCCESS)
     {
         R_ERROR("Vulkan", "Failed to allocate buffer memory (VkResult %d).", result);
         vkDestroyBuffer(m_device, buffer, nullptr);
         return nullptr;
     }
-    result = vkBindBufferMemory(m_device, buffer, memory, 0);
-    if (result != VK_SUCCESS)
-    {
-        R_ERROR("Vulkan", "Failed to bind buffer memory (VkResult %d).", result);
-        vkDestroyBuffer(m_device, buffer, nullptr);
-        vkFreeMemory(m_device, memory, nullptr);
-        return nullptr;
-    }
     VulkanResource* resource = new VulkanResource(m_device, buffer, { resourceId });
     resource->setDescription(description);
-    resource->adoptMemory(memory, hostVisible);
+    resource->adoptMemory(&m_allocator, allocation, hostVisible);
     if (initialSizeBytes)
     {
         void* mapped = resource->map({0, initialSizeBytes});
@@ -438,6 +387,7 @@ Resource* VulkanDevice::createResource(const Resource::Description& description,
         std::memcpy(mapped, pInitialData, initialSizeBytes);
         resource->unmap(mapped, {0, initialSizeBytes});
     }
+    std::lock_guard<std::mutex> lock(m_resourceMutex);
     m_resourceMap.insert(resource);
     return resource;
 }
@@ -703,15 +653,26 @@ ResultCode VulkanDevice::freeSampler(SamplerId sampler)
     return RecluseResult_Ok;
 }
 
-const Descriptor* VulkanDevice::findResourceView(ResourceView view) const
+const Descriptor* VulkanDevice::findResourceView(ResourceView view, U64 frameSerial) const
 {
     if (!view)
         return nullptr;
-    for (Resource* resource : m_resourceMap)
     {
-        const Descriptor* descriptor = static_cast<VulkanResource*>(resource)->findView(view);
-        if (descriptor)
-            return descriptor;
+        std::lock_guard<std::mutex> lock(m_resourceMutex);
+        for (Resource* resource : m_resourceMap)
+        {
+            const Descriptor* descriptor = static_cast<VulkanResource*>(resource)->findView(view);
+            if (descriptor)
+                return descriptor;
+        }
+        for (const RetiredResource& retired : m_retiredResources)
+        {
+            if (retired.serial < frameSerial)
+                continue;
+            const Descriptor* descriptor = static_cast<VulkanResource*>(retired.resource)->findView(view);
+            if (descriptor)
+                return descriptor;
+        }
     }
     for (const auto& swapchain : m_swapchainMap)
     {
@@ -776,7 +737,7 @@ Pipeline VulkanDevice::createPipeline(const PipelineDescription& description)
     desc.entries = layouts;
     desc.numEntries = static_cast<uint>(tables);
 
-    PipelineId id = m_pipelineSystem.createPipeline(m_device, desc, description.allowCaching);
+    PipelineId id = m_pipelineSystem.createPipeline(m_device, m_adapter->get(), desc, description.allowCaching);
     Pipeline pipeline(id);
     return pipeline;
 }
@@ -899,6 +860,7 @@ ResultCode VulkanDevice::freeFrameProcess(FrameProcess* frameProcess)
                 g_frameProcessMap[this].erase(it);
                 nativeProcess->release();
                 delete nativeProcess;
+                collectRetiredResources();
                 return RecluseResult_Ok;
             }   
         }
@@ -934,6 +896,19 @@ ResultCode VulkanDevice::processFrame(FrameHandle frame)
     }
     stream->processed = true;
     stream->awaitingProcessing = false;
+
+    // Report whatever was submitted, even when returning early.
+    struct SubmissionReport
+    {
+        VulkanDevice* device;
+        FrameStream* stream;
+        ~SubmissionReport()
+        {
+            device->submitTrackedFrame(stream->serial, stream->submittedFences);
+            device->collectRetiredResources();
+        }
+    } report{ this, stream };
+
     UPtr address = stream->baseAddress;
     const UPtr endAddress = address + stream->sizeBytes;
 
@@ -972,7 +947,11 @@ ResultCode VulkanDevice::processFrame(FrameHandle frame)
                 submitInfo.pWaitSemaphores      = pWaitSemaphores;
 
                 VkQueue queue = queryQueue(commandQueueType);
-                VkResult result = vkQueueSubmit(queue, 1, &submitInfo, fence);
+                VkResult result = VK_SUCCESS;
+                {
+                    std::lock_guard<std::mutex> lock(m_queueMutex);
+                    result = vkQueueSubmit(queue, 1, &submitInfo, fence);
+                }
                 if (result != VK_SUCCESS)
                 {
                     R_ERROR("Vulkan", "Queue submission failed (VkResult %d).", result);
@@ -988,7 +967,11 @@ ResultCode VulkanDevice::processFrame(FrameHandle frame)
                 VkPresentInfoKHR* info  = reinterpret_cast<VkPresentInfoKHR*>(address);
                 VkQueue queue           = queryQueue(CommandQueueType_Graphics);
 
-                VkResult result = vkQueuePresentKHR(queue, info);
+                VkResult result = VK_SUCCESS;
+                {
+                    std::lock_guard<std::mutex> lock(m_queueMutex);
+                    result = vkQueuePresentKHR(queue, info);
+                }
                 if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
                 {
                     R_ERROR("Vulkan", "Queue presentation failed (VkResult %d).", result);
@@ -1021,9 +1004,87 @@ VkQueue VulkanDevice::queryQueue(CommandQueueType queueType)
     return VK_NULL_HANDLE;
 }
 
+MemoryStatistics VulkanDevice::getMemoryStatistics() const
+{
+    return m_allocator.getStatistics();
+}
+
+std::vector<uint32_t> VulkanDevice::getQueueFamilyIndices() const
+{
+    std::vector<uint32_t> familyIndices;
+    for (uint32_t family : {m_queueIndices.graphics.familyIndex, m_queueIndices.compute.familyIndex,
+        m_queueIndices.copy.familyIndex})
+    {
+        if (family != QueueProperties::kBadIndex &&
+            std::find(familyIndices.begin(), familyIndices.end(), family) == familyIndices.end())
+            familyIndices.push_back(family);
+    }
+    return familyIndices;
+}
+
+U64 VulkanDevice::beginTrackedFrame()
+{
+    std::lock_guard<std::mutex> lock(m_resourceMutex);
+    m_trackedFrames[++m_frameSerial] = { };
+    return m_frameSerial;
+}
+
+void VulkanDevice::submitTrackedFrame(U64 serial, const std::vector<VkFence>& fences)
+{
+    std::lock_guard<std::mutex> lock(m_resourceMutex);
+    auto it = m_trackedFrames.find(serial);
+    if (it != m_trackedFrames.end())
+    {
+        it->second.submitted = true;
+        it->second.fences = fences;
+    }
+}
+
+void VulkanDevice::retireTrackedFrame(U64 serial)
+{
+    std::lock_guard<std::mutex> lock(m_resourceMutex);
+    m_trackedFrames.erase(serial);
+}
+
+void VulkanDevice::collectRetiredResources()
+{
+    std::vector<Resource*> finished;
+    {
+        std::lock_guard<std::mutex> lock(m_resourceMutex);
+        for (auto it = m_trackedFrames.begin(); it != m_trackedFrames.end();)
+        {
+            const TrackedFrame& frame = it->second;
+            const bool completed = frame.submitted && std::all_of(frame.fences.begin(), frame.fences.end(),
+                [this](VkFence fence) { return vkGetFenceStatus(m_device, fence) == VK_SUCCESS; });
+            it = completed ? m_trackedFrames.erase(it) : std::next(it);
+        }
+        const U64 oldestPending = m_trackedFrames.empty() ? ~0ull : m_trackedFrames.begin()->first;
+        auto end = std::remove_if(m_retiredResources.begin(), m_retiredResources.end(),
+            [&](const RetiredResource& retired) {
+                if (retired.serial >= oldestPending)
+                    return false;
+                finished.push_back(retired.resource);
+                return true;
+            });
+        m_retiredResources.erase(end, m_retiredResources.end());
+    }
+    for (Resource* resource : finished)
+        delete resource;
+}
+
+bool VulkanDevice::ownsResource(Resource* resource, U64 frameSerial) const
+{
+    std::lock_guard<std::mutex> lock(m_resourceMutex);
+    if (m_resourceMap.find(resource) != m_resourceMap.end())
+        return true;
+    return std::any_of(m_retiredResources.begin(), m_retiredResources.end(),
+        [=](const RetiredResource& retired) { return retired.resource == resource && retired.serial >= frameSerial; });
+}
+
 ResultCode VulkanDevice::freeResource(Resource* resource)
 {
     if (!resource) return RecluseResult_NullPtrExcept;
+    std::unique_lock<std::mutex> lock(m_resourceMutex);
     auto it = m_resourceMap.find(resource);
     if (it == m_resourceMap.end())
         return RecluseResult_NotFound;
@@ -1034,14 +1095,11 @@ ResultCode VulkanDevice::freeResource(Resource* resource)
                 R_ERROR("Vulkan", "Cannot free a resource referenced by a persistent table.");
                 return RecluseResult_Failed;
             }
-    VkResult result = vkDeviceWaitIdle(m_device);
-    if (result != VK_SUCCESS)
-    {
-        R_ERROR("Vulkan", "Failed to wait before freeing resource (VkResult %d).", result);
-        return RecluseResult_Failed;
-    }
     m_resourceMap.erase(it);
-    delete resource;
+    // Destroyed once every frame begun so far has finished on the GPU.
+    m_retiredResources.push_back({ m_frameSerial, resource });
+    lock.unlock();
+    collectRetiredResources();
     return RecluseResult_Ok;
 }
 } // Vulkan

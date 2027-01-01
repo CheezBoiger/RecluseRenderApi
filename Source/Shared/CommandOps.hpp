@@ -53,6 +53,7 @@ enum CommandOpcode : u16
     CommandOpcode_BindPersistentSamplerTable,
     CommandOpcode_BindVertexBuffer,
     CommandOpcode_BindIndexBuffer,
+    CommandOpcode_CopyBuffer,
 
     CommandOpcode_Count,
 };
@@ -168,6 +169,21 @@ struct DispatchCommand
     U32             x;
     U32             y;
     U32             z;
+};
+
+struct CopyBufferCommand
+{
+    Resource*       destination;
+    Resource*       source;
+    U64             sizeBytes;
+    U64             destinationOffset;
+    U64             sourceOffset;
+};
+
+struct CopyResourceCommand
+{
+    Resource*       destination;
+    Resource*       source;
 };
 
 struct BindResourceTableCommand

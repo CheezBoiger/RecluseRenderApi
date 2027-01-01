@@ -4,95 +4,158 @@
 #include "VulkanCommon.hpp"
 #include <Recluse/Memory/Allocator.hpp>
 #include <Recluse/Memory/BuddyAllocationStrategy.hpp>
+#include <Recluse/Memory/LinearAllocationStrategy.hpp>
 
-#include <vector>
 #include <array>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 namespace Recluse {
 namespace RenderApi {
 namespace Vulkan {
 
-enum HeapType
-{
-    HeapType_Unknown,
-    HeapType_Gpu,
-    HeapType_CpuWrite,
-};
+class HeapInstance;
 
-struct AllocationInstance
+// Buffers (linear) and optimal tiled images are kept in separate blocks, so that
+// bufferImageGranularity never has to be considered between neighboring allocations.
+enum MemoryTiling
 {
-    VkDeviceMemory      memory;
-    VkDeviceSize        totalHeapSizeBytes;
-    U32                 bytesAllocated;
-    VkMemoryHeapFlags   flags;
-    HeapType            heapType;
-    U32                 heapIndex;
+    MemoryTiling_Linear,
+    MemoryTiling_Optimal,
+    MemoryTiling_Count,
 };
 
 struct Allocation
 {
-    VkDeviceMemory      memory;
-    U32                 offsetBytes;
-    U32                 sizeBytes;
-    U32                 allocatorIndex;
-    HeapType            allocationType;
+    VkDeviceMemory      memory          = VK_NULL_HANDLE;
+    VkDeviceSize        offsetBytes     = 0;
+    VkDeviceSize        sizeBytes       = 0;
+    void*               mappedData      = nullptr;  // Already offset. Null if the memory is not host visible.
+    HeapInstance*       heap            = nullptr;  // Null for dedicated allocations.
+    UPtr                blockAddress    = 0;
+    U32                 memoryTypeIndex = 0;
+
+    bool isValid() const { return memory != VK_NULL_HANDLE; }
+    bool isDedicated() const { return isValid() && !heap; }
 };
 
-struct AllocationFreeRequest
+struct MemoryStatistics
 {
-    Allocation  allocation;
-    U32         index;      // The buffer index that requested this allocation be freed.
-                            // Index helps identifies if the allocation is being used by a frame in flight, which means 
-                            // we would need to wait or avoid cleanup while it is active.
+    U32 deviceMemoryCount;      // Live VkDeviceMemory objects, limited by maxMemoryAllocationCount.
+    U32 blockCount;
+    U32 dedicatedCount;
+    U32 suballocationCount;
 };
 
+// A single VkDeviceMemory block, suballocated with a buddy strategy.
 class HeapInstance
 {
 public:
-    HeapInstance() 
-        : m_totalMemory(0ull)
-        , m_memoryTypeIndex(0ull) 
-        , m_memoryHandle(VK_NULL_HANDLE)
-        , m_heapType(HeapType_Unknown)
+    HeapInstance(U32 memoryTypeIndex, MemoryTiling tiling)
+        : m_memoryTypeIndex(memoryTypeIndex)
+        , m_tiling(tiling)
     { }
 
-    ~HeapInstance() { }
+    HeapInstance(const HeapInstance&) = delete;
+    HeapInstance& operator=(const HeapInstance&) = delete;
 
-    VkResult        allocateMemory(VkMemoryRequirements& requirements, VkMemoryPropertyFlags properties, VkDeviceMemory& memory);
-    void            freeMemory(VkDeviceMemory memory);
-
-    void            initialize(VkDevice device, VkDeviceSize totalHeapSize, U32 memoryTypeIndex);
+    // totalHeapSize must be a power of two.
+    VkResult        initialize(VkDevice device, VkDeviceSize totalHeapSize, bool hostVisible);
     void            release(VkDevice device);
 
-    B32             isInitialized() const { return m_memoryHandle != VK_NULL_HANDLE; }
-    
+    bool            allocate(VkDeviceSize sizeBytes, VkDeviceSize alignment, Allocation& output);
+    void            free(const Allocation& allocation);
+
+    bool            isEmpty() const { return m_allocationCount == 0; }
+    U32             getAllocationCount() const { return m_allocationCount; }
+    U32             getMemoryTypeIndex() const { return m_memoryTypeIndex; }
+    MemoryTiling    getTiling() const { return m_tiling; }
+
 private:
-    VkDeviceMemory              m_memoryHandle;
-    VkDeviceSize                m_totalMemory;
-    uint32_t                    m_memoryTypeIndex;
-    HeapType                    m_heapType;
-    allocator_t<BuddyStrategy>  m_allocator;
+    VkDeviceMemory                  m_memoryHandle      = VK_NULL_HANDLE;
+    void*                           m_mappedData        = nullptr;
+    U32                             m_memoryTypeIndex;
+    MemoryTiling                    m_tiling;
+    U32                             m_allocationCount   = 0;
+    allocator_t<BuddyStrategy>      m_allocator;
 };
 
-class AllocatorHandler
+// Device wide memory allocator. Thread safe.
+class VulkanAllocator
 {
 public:
-    void        initialize(U32 bufferCount);
-    void        release();
+    void                initialize(VkDevice device, const VkPhysicalDeviceMemoryProperties& properties, U32 maxAllocationCount);
+    void                release();
 
-    Allocation  allocate(VkDeviceSize requestedSizeBytes, ResourceMemoryUsage usage);
-    void        cleanUpResources(U32 bufferIndex);
+    // Allocate memory for the object, and bind it.
+    VkResult            allocateBuffer(VkBuffer buffer, ResourceMemoryUsage usage, Allocation& output);
+    VkResult            allocateImage(VkImage image, ResourceMemoryUsage usage, Allocation& output);
 
-    void        incrementAndUpdate();
+    // The object bound to the allocation must already be destroyed.
+    void                free(Allocation& allocation);
+
+    MemoryStatistics    getStatistics() const;
 
 private:
-    struct AllocationContext
+    struct Request
     {
-        std::array<std::vector<HeapInstance>, ResourceMemoryUsage_Count> instances;
-        
+        VkMemoryRequirements            requirements;
+        VkMemoryDedicatedAllocateInfo   dedicatedInfo;
+        bool                            requiresDedicated;
+        bool                            prefersDedicated;
+        ResourceMemoryUsage             usage;
+        MemoryTiling                    tiling;
     };
-    
-    std::vector<AllocationContext> m_allocationContext;
+
+    VkResult                allocate(const Request& request, Allocation& output);
+    VkResult                allocateFromType(const Request& request, U32 memoryTypeIndex, Allocation& output);
+    VkResult                allocateDedicated(const Request& request, U32 memoryTypeIndex, Allocation& output);
+    std::vector<U32>        findMemoryTypes(U32 memoryTypeBits, ResourceMemoryUsage usage) const;
+    VkDeviceSize            preferredBlockSize(U32 memoryTypeIndex) const;
+
+    typedef std::vector<std::unique_ptr<HeapInstance>> Pool;
+
+    VkDevice                                                            m_device = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties                                    m_properties = { };
+    U32                                                                 m_maxAllocationCount = 0;
+    U32                                                                 m_deviceMemoryCount = 0;
+    U32                                                                 m_dedicatedCount = 0;
+    std::array<std::array<Pool, MemoryTiling_Count>, VK_MAX_MEMORY_TYPES> m_pools;
+    mutable std::mutex                                                  m_mutex;
+};
+
+struct TransientAllocation
+{
+    VkBuffer        buffer      = VK_NULL_HANDLE;
+    VkDeviceSize    offsetBytes = 0;
+    void*           mappedData  = nullptr;
+
+    bool isValid() const { return buffer != VK_NULL_HANDLE; }
+};
+
+// Linear allocator of host visible buffer memory, for data which only lives as long as one frame.
+// Not thread safe.
+class TransientAllocator
+{
+public:
+    static const VkDeviceSize kDefaultBlockSizeBytes = 4ull * 1024ull * 1024ull;
+
+    TransientAllocation     allocate(VkDevice device, VulkanAllocator& allocator, const std::vector<uint32_t>& familyIndices,
+                                VkDeviceSize sizeBytes, VkDeviceSize alignment);
+    // Only call once the GPU no longer reads any of the allocations.
+    void                    reset();
+    void                    release(VkDevice device, VulkanAllocator& allocator);
+
+private:
+    struct Block
+    {
+        VkBuffer                        buffer = VK_NULL_HANDLE;
+        Allocation                      memory;
+        allocator_t<LinearStrategy>     linear;
+    };
+
+    std::vector<std::unique_ptr<Block>> m_blocks;
 };
 } // Vulkan
 } // RenderApi

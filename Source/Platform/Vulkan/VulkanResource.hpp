@@ -104,8 +104,10 @@ public:
     static VkMemoryRequirements2            queryDeviceImageMemoryRequirements(VkDevice device, const VkImageCreateInfo& imageCi);
     
     void                                    setInitialResourceState(ResourceState state) { m_initialResourceState = state; }
-    void                                    adoptMemory(VkDeviceMemory memory, bool hostVisible) {
-        m_ownedMemory = memory;
+    // Takes ownership of the buffer or image, along with the memory bound to it.
+    void                                    adoptMemory(VulkanAllocator* allocator, const Allocation& allocation, bool hostVisible) {
+        m_allocator = allocator;
+        m_memoryAllocation = allocation;
         m_hostVisible = hostVisible;
     }
 private:
@@ -118,9 +120,8 @@ private:
     VkDevice                                                m_device;
     std::map<std::array<U32, 7>, Descriptor>                m_views;
     std::map<std::pair<uint, uint>, Descriptor>             m_constantBufferViews;
-    VkDeviceMemory                                          m_ownedMemory = VK_NULL_HANDLE;
+    VulkanAllocator*                                        m_allocator = nullptr;
     bool                                                    m_hostVisible = false;
-    void*                                                   m_mappedBase = nullptr;
     void*                                                   m_mappedPointer = nullptr;
     
 };

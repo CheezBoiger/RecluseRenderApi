@@ -414,6 +414,9 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
 
     if (description.enableRayTracing && !supportsRayTracingPipeline)
         return nullptr;
+    if (description.enableMeshShaders &&
+        !findSupportDeviceExtension(VK_EXT_MESH_SHADER_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size()))
+        return nullptr;
 
     if (supportsTimelineSemaphore)
     {
@@ -464,8 +467,8 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
         VkPhysicalDeviceMeshShaderFeaturesEXT* meshShader = features.find<VkPhysicalDeviceMeshShaderFeaturesEXT>();
         if (meshShader)
         {
-            R_ASSERT(meshShader->meshShader == true);
-            R_ASSERT(meshShader->taskShader == true);
+            if (!meshShader->meshShader || !meshShader->taskShader)
+                return nullptr;
             meshShader->multiviewMeshShader = false;
             meshShader->primitiveFragmentShadingRateMeshShader = false;
         }

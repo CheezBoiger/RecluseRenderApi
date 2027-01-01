@@ -24,6 +24,8 @@ set(RECLUSE_VULKAN_FILES
 	${RECLUSE_VULKAN_PATH}/VulkanAdapter.cpp
 	${RECLUSE_VULKAN_PATH}/VulkanAllocator.hpp
 	${RECLUSE_VULKAN_PATH}/VulkanAllocator.cpp
+	${RECLUSE_VULKAN_PATH}/VulkanCopy.hpp
+	${RECLUSE_VULKAN_PATH}/VulkanCopy.cpp
 	${RECLUSE_VULKAN_PATH}/VulkanResource.hpp
 	${RECLUSE_VULKAN_PATH}/VulkanResource.cpp
 	${RECLUSE_VULKAN_PATH}/VulkanInstance.hpp

@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform texture2D sourceImage;
+layout(set = 0, binding = 1) uniform sampler sourceSampler;
+layout(set = 0, binding = 2) buffer Output { uint pixels[2]; } outputData;
+void main()
+{
+	ivec2 size = textureSize(sampler2D(sourceImage, sourceSampler), 0);
+	outputData.pixels[0] = packUnorm4x8(texelFetch(sampler2D(sourceImage, sourceSampler), ivec2(0), 0));
+	outputData.pixels[1] = packUnorm4x8(texelFetch(sampler2D(sourceImage, sourceSampler), size / 2, 0));
+}

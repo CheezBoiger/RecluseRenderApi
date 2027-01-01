@@ -64,6 +64,8 @@ void VulkanFrameProcess::beginFrame(const FrameDescription& frameDescription)
         }
     }
 
+    m_device->retireTrackedFrame(frame.frameStream.serial);
+    m_device->collectRetiredResources();
     frame.reset(device);
     m_currentFrameIndex = frameIndex;
 
@@ -78,7 +80,20 @@ void VulkanFrameProcess::beginFrame(const FrameDescription& frameDescription)
         }
         m_swapchainRef = swapchain;
     }
+    frame.frameStream.serial = m_device->beginTrackedFrame();
     m_frameReady = true;
+}
+
+TransientAllocation VulkanFrameProcess::allocateTransient(VkDeviceSize sizeBytes, VkDeviceSize alignment)
+{
+    std::lock_guard<std::mutex> lock(m_transientMutex);
+    if (!m_frameReady)
+    {
+        R_ERROR("Vulkan", "Transient memory can only be allocated during an active frame.");
+        return { };
+    }
+    return m_frames[currentFrameIndex()].transient.allocate(m_device->get(), m_device->getAllocator(),
+        m_device->getQueueFamilyIndices(), sizeBytes, alignment);
 }
 
 void CommandPoolContext::reset(VkDevice device)
@@ -114,6 +129,7 @@ void Frame::reset(VkDevice device)
 
     frameMemory.clear();
     scratch.clear();
+    transient.reset();
     globalContext.secondaryCommandBufferMap.clear();
 
     for (auto& it : threadContexts)
@@ -137,6 +153,7 @@ FrameHandle VulkanFrameProcess::endFrame()
         if (!ensureGraphicsSubmission(frame))
         {
             m_device->invalidateSubmissionState();
+            m_device->retireTrackedFrame(frame.frameStream.serial);
             m_frameReady = false;
             m_swapchainRef = nullptr;
             return 0;
@@ -354,7 +371,8 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
         VulkanCommandListEncoder encoder(device);
         StateTracker tracker = { frame.globalContext, cmdBuffer, commandPoolContext, 
             threadContext.descriptorPoolContext,
-            m_device->getPipelineSystem(), m_device->getLayoutSystem(), *m_device };
+            m_device->getPipelineSystem(), m_device->getLayoutSystem(), *m_device, familyIndex,
+            frame.frameStream.serial };
         if (!cmdBuffer || encoder(chunk, tracker) != VK_SUCCESS)
             encodingFailed.store(true);
 
@@ -465,9 +483,11 @@ void VulkanFrameProcess::release()
     for (uint i = 0; i < m_frames.size(); ++i)
     {
         Frame& frame = m_frames[i];
-    
+
+        m_device->retireTrackedFrame(frame.frameStream.serial);
         for (VkFence fence : frame.frameStream.fences)
             vkDestroyFence(device, fence, nullptr);
+        frame.transient.release(device, m_device->getAllocator());
 
         if (frame.frameSemaphore)
             vkDestroySemaphore(device, frame.frameSemaphore, nullptr);

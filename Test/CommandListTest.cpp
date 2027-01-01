@@ -116,6 +116,22 @@ TEST(CommandListTest, RecordsIndexedBufferBindings)
     EXPECT_EQ(draw->startInstance, 5u);
 }
 
+TEST(CommandListTest, RecordsRayDispatch)
+{
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    list.begin();
+    list.dispatchRays(640, 480, 2);
+    list.end();
+    auto* header = reinterpret_cast<CommandHeader*>(list.getPrimaryChunk().baseAddress + sizeof(CommandHeader));
+    ASSERT_EQ(header->opcode, CommandOpcode_DispatchRays);
+    ASSERT_EQ(header->size, sizeof(DispatchCommand));
+    const auto* command = CommandHeader::dataOffset<DispatchCommand>(header);
+    EXPECT_EQ(command->x, 640u);
+    EXPECT_EQ(command->y, 480u);
+    EXPECT_EQ(command->z, 2u);
+}
+
 TEST(CommandListTest, AllocateTypedTables)
 {
     struct alignas(16) ResourceTable { ResourceView views[2]; };

@@ -123,6 +123,16 @@ public:
     void drawInstanced(uint vertexCount, uint instanceCount, uint baseVertex, uint baseInstance);
     void dispatch(U32 x, U32 y, U32 z);
     void dispatchMesh(U32 x, U32 y, U32 z);
+    // Bind a ray tracing pipeline and its descriptor tables before dispatching.
+    void dispatchRays(U32 width, U32 height, U32 depth);
+
+    // Copies require the source to be in ResourceState_CopySource and the destination in
+    // ResourceState_CopyDestination, and both to remain alive through encoding and GPU use.
+    // A sizeBytes of zero copies the rest of the source buffer.
+    void copyBuffer(Resource* destination, Resource* source, U64 sizeBytes = 0, U64 destinationOffset = 0, U64 sourceOffset = 0);
+    // Copies whole resources: buffer to buffer, image to image, or between a buffer and an image.
+    // Image data in buffers is tightly packed, one array layer after another.
+    void copyResource(Resource* destination, Resource* source);
 
     void drawIndexedInstancedIndirect(Resource* buffer, U64 offset, U32 drawCount, U32 stride);
     void drawInstancedIndirect(Resource* buffer, U64 offset, U32 drawCount, U32 stride);

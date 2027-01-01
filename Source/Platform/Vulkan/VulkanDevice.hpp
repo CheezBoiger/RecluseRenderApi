@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include <mutex>
 #include <atomic>
+#include <functional>
 
 namespace Recluse {
 namespace RenderApi {
@@ -83,6 +84,20 @@ public:
     virtual FrameProcess*   createFrameProcess(const FrameProcess::Description& description) override;
     virtual ResultCode      freeFrameProcess(FrameProcess* frameProcess) override;
     virtual ResultCode      processFrame(FrameHandle frame) override;
+    virtual ResultCode      copyBuffer(Resource* destination, Resource* source, U64 sizeBytes = 0,
+        U64 destinationOffset = 0, U64 sourceOffset = 0) override;
+    virtual ResultCode      copyResource(Resource* destination, Resource* source) override;
+
+    VulkanAllocator&        getAllocator() { return m_allocator; }
+    virtual MemoryStatistics getMemoryStatistics() const;
+    std::vector<uint32_t>   getQueueFamilyIndices() const;
+
+    // Frame tracking, used to defer the destruction of freed resources until the GPU is done with them.
+    U64                     beginTrackedFrame();
+    void                    submitTrackedFrame(U64 serial, const std::vector<VkFence>& fences);
+    // Must be called before the fences of a submitted frame are destroyed.
+    void                    retireTrackedFrame(U64 serial);
+    void                    collectRetiredResources();
 
     VkDevice                operator()() const { return m_device; }
     VkDevice                get() const { return m_device; }
@@ -105,8 +120,9 @@ public:
         auto it = m_samplers.find(sampler);
         return it == m_samplers.end() ? VK_NULL_HANDLE : it->second;
     }
-    const Descriptor*       findResourceView(ResourceView view) const;
-    bool ownsResource(Resource* resource) const { return m_resourceMap.find(resource) != m_resourceMap.end(); }
+    // Freed resources are still found while encoding a frame that was begun before they were freed.
+    const Descriptor*       findResourceView(ResourceView view, U64 frameSerial = ~0ull) const;
+    bool                    ownsResource(Resource* resource, U64 frameSerial = ~0ull) const;
     bool getPersistentResourceTable(PersistentResourceTable table, const PipelineLayout& layout, std::vector<ResourceView>& views) const;
     bool getPersistentSamplerTable(PersistentSamplerTable table, const PipelineLayout& layout, std::vector<SamplerId>& samplers) const;
     struct PersistentDescriptorAllocation {
@@ -119,6 +135,10 @@ public:
     void storePersistentDescriptorSets(PersistentDescriptorKey key, DescriptorPool&& pool, std::vector<VkDescriptorSet>&& sets) const;
 
 private:
+    // Records and submits a one-off command buffer, then waits for the GPU to finish it.
+    ResultCode              submitImmediate(const std::function<bool(VkCommandBuffer)>& record);
+
+    std::mutex              m_queueMutex;   // Queues require external synchronization.
     VkDevice                m_device;
     VulkanAdapter*          m_adapter;
 
@@ -132,6 +152,20 @@ private:
 
     std::map<VkSurfaceKHR, VulkanSwapchain>         m_swapchainMap;
     std::unordered_set<Resource*>                   m_resourceMap;
+
+    struct RetiredResource {
+        U64         serial;     // Last frame which may reference the resource.
+        Resource*   resource;
+    };
+    struct TrackedFrame {
+        bool                    submitted = false;
+        std::vector<VkFence>    fences;
+    };
+    VulkanAllocator                                 m_allocator;
+    std::vector<RetiredResource>                    m_retiredResources;
+    std::map<U64, TrackedFrame>                     m_trackedFrames;
+    U64                                             m_frameSerial = 0;
+    mutable std::mutex                              m_resourceMutex;    // Guards the resources and tracked frames.
     std::unordered_map<SamplerId, VkSampler>        m_samplers;
     std::unordered_map<U64, std::vector<DescriptorTableLayout>> m_descriptorLayouts;
     template<typename T> struct PersistentTableData {

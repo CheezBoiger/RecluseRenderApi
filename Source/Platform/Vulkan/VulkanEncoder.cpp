@@ -5,6 +5,7 @@
 #include "VulkanFrameProcess.hpp"
 #include "VulkanSwapchain.hpp"
 #include "VulkanAdapter.hpp"
+#include "VulkanCopy.hpp"
 
 #include <Shared/CommandOps.hpp>
 
@@ -34,12 +35,16 @@ VkResult VulkanCommandListEncoder::encode(const CommandStreamChunk& chunk, State
         table[CommandOpcode_BindPersistentResourceTable] = &VulkanCommandListEncoder::encodeBindPersistentResourceTable;
         table[CommandOpcode_BindPersistentSamplerTable] = &VulkanCommandListEncoder::encodeBindPersistentSamplerTable;
         table[CommandOpcode_Dispatch] = &VulkanCommandListEncoder::encodeDispatch;
+        table[CommandOpcode_DispatchMesh] = &VulkanCommandListEncoder::encodeDispatchMesh;
+        table[CommandOpcode_DispatchRays] = &VulkanCommandListEncoder::encodeDispatchRays;
         table[CommandOpcode_DrawInstanced] = &VulkanCommandListEncoder::encodeDraw;
         table[CommandOpcode_DrawIndexedInstanced] = &VulkanCommandListEncoder::encodeDrawIndexed;
         table[CommandOpcode_BindVertexBuffer] = &VulkanCommandListEncoder::encodeBindVertexBuffer;
         table[CommandOpcode_BindIndexBuffer] = &VulkanCommandListEncoder::encodeBindIndexBuffer;
         table[CommandOpcode_SetViewport] = &VulkanCommandListEncoder::encodeSetViewport;
         table[CommandOpcode_SetScissor] = &VulkanCommandListEncoder::encodeSetScissor;
+        table[CommandOpcode_CopyBuffer] = &VulkanCommandListEncoder::encodeCopyBuffer;
+        table[CommandOpcode_CopyResource] = &VulkanCommandListEncoder::encodeCopyResource;
         return table;
     }();
 
@@ -92,7 +97,7 @@ void VulkanCommandListEncoder::encodeBegin(const CommandStreamChunk& chunk, UPtr
             for (uint i = 0; i < rtHeader->numRenderTargets; ++i)
             {
                 ResourceView view = views[i].view;
-                const Descriptor* descriptor = tracker.device.findResourceView(view);
+                const Descriptor* descriptor = tracker.device.findResourceView(view, tracker.frameSerial);
                 if (!descriptor || descriptor->viewType != ResourceViewType_RenderTarget)
                 {
                     R_ERROR("Vulkan", "Invalid bundle render target view.");
@@ -106,7 +111,7 @@ void VulkanCommandListEncoder::encodeBegin(const CommandStreamChunk& chunk, UPtr
             if (rtHeader->hasDepthStencil)
             {
                 ResourceView depthStencilView = views[rtHeader->numRenderTargets].view;
-                const Descriptor* descriptor = tracker.device.findResourceView(depthStencilView);
+                const Descriptor* descriptor = tracker.device.findResourceView(depthStencilView, tracker.frameSerial);
                 if (!descriptor || descriptor->viewType != ResourceViewType_DepthStencil)
                 {
                     R_ERROR("Vulkan", "Invalid bundle depth-stencil view.");
@@ -565,7 +570,7 @@ bool VulkanCommandListEncoder::bindDescriptors(StateTracker& tracker)
             }
             else
             {
-                const Descriptor* descriptor = tracker.device.findResourceView(m_resourceTable[binding.tableOffset + element]);
+                const Descriptor* descriptor = tracker.device.findResourceView(m_resourceTable[binding.tableOffset + element], tracker.frameSerial);
                 const ResourceViewType expected = binding.type == DescriptorType_ConstantBuffer ? ResourceViewType_ConstantBuffer :
                     binding.type == DescriptorType_ShaderResource ? ResourceViewType_ShaderResource : ResourceViewType_UnorderedAccess;
                 if (!descriptor || !descriptor->resource || descriptor->resource->getDevice() != m_device ||
@@ -629,6 +634,131 @@ void VulkanCommandListEncoder::encodeDispatch(const CommandStreamChunk&, UPtr ad
     vkCmdDispatch(tracker.commandbuffer, command->x, command->y, command->z);
 }
 
+bool VulkanCommandListEncoder::prepareCopy(const CommandStreamChunk& chunk, StateTracker& tracker,
+    Resource* destination, Resource* source)
+{
+    if ((chunk.type == CommandType_Bundle && (chunk.flags & CommandStreamChunk::Flag_InRenderPass)) ||
+        !tracker.device.ownsResource(destination, tracker.frameSerial) ||
+        !tracker.device.ownsResource(source, tracker.frameSerial))
+    {
+        R_ERROR("Vulkan", "Copies require resources owned by this device, outside a render-pass bundle.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return false;
+    }
+    flushBarriers(tracker);
+    return true;
+}
+
+void VulkanCommandListEncoder::encodeCopyBuffer(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
+{
+    const auto* command = reinterpret_cast<const CopyBufferCommand*>(address + sizeof(CommandHeader));
+    if (prepareCopy(chunk, tracker, command->destination, command->source) &&
+        !recordBufferCopy(tracker.commandbuffer, static_cast<VulkanResource*>(command->destination),
+            static_cast<VulkanResource*>(command->source), command->sizeBytes,
+            command->destinationOffset, command->sourceOffset))
+    {
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+    }
+}
+
+void VulkanCommandListEncoder::encodeCopyResource(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
+{
+    const auto* command = reinterpret_cast<const CopyResourceCommand*>(address + sizeof(CommandHeader));
+    if (prepareCopy(chunk, tracker, command->destination, command->source) &&
+        !recordResourceCopy(tracker.commandbuffer, static_cast<VulkanResource*>(command->destination),
+            static_cast<VulkanResource*>(command->source)))
+    {
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+    }
+}
+
+void VulkanCommandListEncoder::encodeDispatchRays(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
+{
+    if ((chunk.type == CommandType_Bundle && (chunk.flags & CommandStreamChunk::Flag_InRenderPass)) ||
+        !m_currentPipeline.isValid() || m_currentPipeline.type != PipelineType_RayTrace)
+    {
+        R_ERROR("Vulkan", "Ray dispatch requires a ray tracing pipeline outside a render-pass bundle.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    auto trace = reinterpret_cast<PFN_vkCmdTraceRaysKHR>(vkGetDeviceProcAddr(m_device, "vkCmdTraceRaysKHR"));
+    if (!trace || !m_currentPipeline.raygen.deviceAddress)
+    {
+        R_ERROR("Vulkan", "Ray tracing dispatch is unavailable.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    uint32_t familyCount = 0;
+    const VkPhysicalDevice physical = tracker.device.getAdapter()->get();
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
+    if (tracker.queueFamilyIndex >= familyCount || !(families[tracker.queueFamilyIndex].queueFlags & VK_QUEUE_COMPUTE_BIT))
+    {
+        R_ERROR("Vulkan", "Ray dispatch requires a compute-capable queue.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    VkPhysicalDeviceRayTracingPipelinePropertiesKHR rayProperties = {};
+    rayProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 properties = {};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &rayProperties;
+    vkGetPhysicalDeviceProperties2(tracker.device.getAdapter()->get(), &properties);
+    const auto* command = reinterpret_cast<const DispatchCommand*>(address + sizeof(CommandHeader));
+    const uint64_t xy = uint64_t(command->x) * command->y;
+    if (command->x > uint64_t(properties.properties.limits.maxComputeWorkGroupCount[0]) * properties.properties.limits.maxComputeWorkGroupSize[0] ||
+        command->y > uint64_t(properties.properties.limits.maxComputeWorkGroupCount[1]) * properties.properties.limits.maxComputeWorkGroupSize[1] ||
+        command->z > uint64_t(properties.properties.limits.maxComputeWorkGroupCount[2]) * properties.properties.limits.maxComputeWorkGroupSize[2] ||
+        (command->z && xy > rayProperties.maxRayDispatchInvocationCount / command->z))
+    {
+        R_ERROR("Vulkan", "Ray dispatch dimensions exceed device limits.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    flushBarriers(tracker);
+    if (!bindDescriptors(tracker)) return;
+    const VkStridedDeviceAddressRegionKHR callable = {};
+    trace(tracker.commandbuffer, &m_currentPipeline.raygen, &m_currentPipeline.miss, &m_currentPipeline.hit,
+        &callable, command->x, command->y, command->z);
+}
+
+void VulkanCommandListEncoder::encodeDispatchMesh(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
+{
+    if ((!isInRenderPass() && !(chunk.type == CommandType_Bundle && (chunk.flags & CommandStreamChunk::Flag_InRenderPass))) ||
+        !m_currentPipeline.isValid() || m_currentPipeline.type != PipelineType_Mesh)
+    {
+        R_ERROR("Vulkan", "Mesh dispatch requires an active render pass and a mesh pipeline.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    auto drawMeshTasks = reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(vkGetDeviceProcAddr(m_device, "vkCmdDrawMeshTasksEXT"));
+    if (!drawMeshTasks)
+    {
+        R_ERROR("Vulkan", "Mesh shader dispatch is not enabled on this device.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    VkPhysicalDeviceMeshShaderPropertiesEXT meshProperties = {};
+    meshProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 properties = {};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &meshProperties;
+    vkGetPhysicalDeviceProperties2(tracker.device.getAdapter()->get(), &properties);
+    const auto* command = reinterpret_cast<const DispatchCommand*>(address + sizeof(CommandHeader));
+    const uint32_t* limits = m_currentPipeline.hasTaskShader ? meshProperties.maxTaskWorkGroupCount : meshProperties.maxMeshWorkGroupCount;
+    const uint32_t total = m_currentPipeline.hasTaskShader ? meshProperties.maxTaskWorkGroupTotalCount : meshProperties.maxMeshWorkGroupTotalCount;
+    if (command->x > limits[0] || command->y > limits[1] || command->z > limits[2] ||
+        (command->z && static_cast<uint64_t>(command->x) * command->y > total / command->z))
+    {
+        R_ERROR("Vulkan", "Mesh dispatch workgroup count exceeds device limits.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    if (bindDescriptors(tracker))
+        drawMeshTasks(tracker.commandbuffer, command->x, command->y, command->z);
+}
+
 void VulkanCommandListEncoder::encodeDraw(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
 {
     if (!isInRenderPass() && !(chunk.type == CommandType_Bundle && (chunk.flags & CommandStreamChunk::Flag_InRenderPass)))
@@ -637,7 +767,7 @@ void VulkanCommandListEncoder::encodeDraw(const CommandStreamChunk& chunk, UPtr 
         m_result = VK_ERROR_INITIALIZATION_FAILED;
         return;
     }
-    if (m_currentPipeline.bindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS || !bindDescriptors(tracker))
+    if (m_currentPipeline.type != PipelineType_Graphics || !bindDescriptors(tracker))
     {
         if (m_result == VK_SUCCESS)
         {
@@ -654,7 +784,7 @@ void VulkanCommandListEncoder::encodeBindVertexBuffer(const CommandStreamChunk&,
 {
     const auto* command = reinterpret_cast<const BindVertexBufferCommand*>(address + sizeof(CommandHeader));
     const auto limits = VulkanAdapter::gatherProperties(tracker.device.getAdapter()->get()).limits;
-    if (!tracker.device.ownsResource(command->buffer) || command->binding >= limits.maxVertexInputBindings)
+    if (!tracker.device.ownsResource(command->buffer, tracker.frameSerial) || command->binding >= limits.maxVertexInputBindings)
     {
         R_ERROR("Vulkan", "Invalid vertex buffer or binding index.");
         m_result = VK_ERROR_INITIALIZATION_FAILED;
@@ -676,7 +806,7 @@ void VulkanCommandListEncoder::encodeBindVertexBuffer(const CommandStreamChunk&,
 void VulkanCommandListEncoder::encodeBindIndexBuffer(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
 {
     const auto* command = reinterpret_cast<const BindIndexBufferCommand*>(address + sizeof(CommandHeader));
-    if (!tracker.device.ownsResource(command->buffer) ||
+    if (!tracker.device.ownsResource(command->buffer, tracker.frameSerial) ||
         (command->type != IndexType_Unsigned16 && command->type != IndexType_Unsigned32))
     {
         R_ERROR("Vulkan", "Invalid index buffer or index type.");
@@ -715,7 +845,7 @@ void VulkanCommandListEncoder::encodeDrawIndexed(const CommandStreamChunk& chunk
         m_result = VK_ERROR_INITIALIZATION_FAILED;
         return;
     }
-    if (m_currentPipeline.bindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS || !bindDescriptors(tracker))
+    if (m_currentPipeline.type != PipelineType_Graphics || !bindDescriptors(tracker))
     {
         if (m_result == VK_SUCCESS)
         {
@@ -801,7 +931,7 @@ void VulkanCommandListEncoder::beginRenderPass(StateTracker& tracker, UPtr rende
     VkExtent2D extent = { UINT32_MAX, UINT32_MAX };
     for (uint i = 0; i < renderTargetsHeader->numRenderTargets; ++i)
     {
-        const Descriptor* nativeView = tracker.device.findResourceView(viewId[i].view);
+        const Descriptor* nativeView = tracker.device.findResourceView(viewId[i].view, tracker.frameSerial);
         if (!nativeView || nativeView->viewType != ResourceViewType_RenderTarget)
         {
             R_ERROR("Vulkan", "Invalid render target view.");
@@ -821,7 +951,7 @@ void VulkanCommandListEncoder::beginRenderPass(StateTracker& tracker, UPtr rende
 
     if (renderTargetsHeader->hasDepthStencil)
     {
-        const Descriptor* nativeView = tracker.device.findResourceView(viewId[renderTargetsHeader->numRenderTargets].view);
+        const Descriptor* nativeView = tracker.device.findResourceView(viewId[renderTargetsHeader->numRenderTargets].view, tracker.frameSerial);
         if (!nativeView || nativeView->viewType != ResourceViewType_DepthStencil)
         {
             R_ERROR("Vulkan", "Invalid depth-stencil view.");

@@ -90,6 +90,31 @@ void CommandList::dispatch(U32 x, U32 y, U32 z)
     m_primaryChunk.sizeBytes += CommandHeader::dataSize<DispatchCommand>();
 }
 
+void CommandList::copyBuffer(Resource* destination, Resource* source, U64 sizeBytes, U64 destinationOffset, U64 sourceOffset)
+{
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<CopyBufferCommand>(), 1u);
+    header->opcode = CommandOpcode_CopyBuffer;
+    header->size = sizeof(CopyBufferCommand);
+    CopyBufferCommand* command = CommandHeader::dataOffset<CopyBufferCommand>(header);
+    command->destination = destination;
+    command->source = source;
+    command->sizeBytes = sizeBytes;
+    command->destinationOffset = destinationOffset;
+    command->sourceOffset = sourceOffset;
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<CopyBufferCommand>();
+}
+
+void CommandList::copyResource(Resource* destination, Resource* source)
+{
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<CopyResourceCommand>(), 1u);
+    header->opcode = CommandOpcode_CopyResource;
+    header->size = sizeof(CopyResourceCommand);
+    CopyResourceCommand* command = CommandHeader::dataOffset<CopyResourceCommand>(header);
+    command->destination = destination;
+    command->source = source;
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<CopyResourceCommand>();
+}
+
 void CommandList::dispatchMesh(U32 x, U32 y, U32 z)
 {
     CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<DispatchCommand>(), 1u);
@@ -99,6 +124,18 @@ void CommandList::dispatchMesh(U32 x, U32 y, U32 z)
     command->x = x;
     command->y = y;
     command->z = z;
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<DispatchCommand>();
+}
+
+void CommandList::dispatchRays(U32 width, U32 height, U32 depth)
+{
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<DispatchCommand>(), 1u);
+    header->opcode = CommandOpcode_DispatchRays;
+    header->size = sizeof(DispatchCommand);
+    DispatchCommand* command = CommandHeader::dataOffset<DispatchCommand>(header);
+    command->x = width;
+    command->y = height;
+    command->z = depth;
     m_primaryChunk.sizeBytes += CommandHeader::dataSize<DispatchCommand>();
 }
 

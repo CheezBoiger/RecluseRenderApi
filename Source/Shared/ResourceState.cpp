@@ -47,5 +47,10 @@ void removeResourceState(ResourceId id)
     g_resourceStates.erase(id.value);
 }
 } // Database
+
+ResourceState Resource::getResourceState() const
+{
+    return Database::obtainResourceState(getId());
+}
 } // RenderApi
 } // Recluse

@@ -75,11 +75,20 @@ struct PipelineData
     PipelineLayout*     layout;
     PipelineLayout::Id  layoutId;
     VkPipelineBindPoint bindPoint;
+    PipelineType type = PipelineType_Graphics;
+    bool hasTaskShader = false;
+    VkBuffer shaderTable = VK_NULL_HANDLE;
+    VkDeviceMemory shaderTableMemory = VK_NULL_HANDLE;
+    VkStridedDeviceAddressRegionKHR raygen = {}, miss = {}, hit = {};
 
     PipelineData(VkPipeline p = VK_NULL_HANDLE, PipelineLayout* l = nullptr, PipelineLayout::Id lid = {})
         : pipeline(p), layout(l), layoutId(lid) {}
 
     void release(VkDevice device) {
+        if (shaderTable) vkDestroyBuffer(device, shaderTable, nullptr);
+        if (shaderTableMemory) vkFreeMemory(device, shaderTableMemory, nullptr);
+        shaderTable = VK_NULL_HANDLE;
+        shaderTableMemory = VK_NULL_HANDLE;
         if (pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(device, pipeline, nullptr);
             pipeline = VK_NULL_HANDLE;
@@ -93,6 +102,9 @@ struct PipelineOut
     VkPipeline handle = VK_NULL_HANDLE;
     PipelineLayout* layout = nullptr;
     VkPipelineBindPoint bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    PipelineType type = PipelineType_Graphics;
+    bool hasTaskShader = false;
+    VkStridedDeviceAddressRegionKHR raygen = {}, miss = {}, hit = {};
     Bool isValid() const { return (handle != VK_NULL_HANDLE) && (layout != nullptr); }
 };
 
@@ -129,7 +141,7 @@ public:
 
     void        release(VkDevice device);
 
-    PipelineId  createPipeline(VkDevice device, const Description& desc, Bool cache);
+    PipelineId  createPipeline(VkDevice device, VkPhysicalDevice physicalDevice, const Description& desc, Bool cache);
     Bool        destroyPipeline(VkDevice device, PipelineId id);
 
     ResultCode  cachePipeline(PipelineId id, Pipeline::StreamChunk* chunk);
@@ -140,7 +152,8 @@ public:
     PipelineOut getPipeline(PipelineId id) const {
         auto it = m_pipelines.find(id);
         if (it != m_pipelines.end()) {
-            return { it->second.pipeline, it->second.layout, it->second.bindPoint };
+            return { it->second.pipeline, it->second.layout, it->second.bindPoint, it->second.type, it->second.hasTaskShader,
+                it->second.raygen, it->second.miss, it->second.hit };
         }
         return { VK_NULL_HANDLE, nullptr };
     }
