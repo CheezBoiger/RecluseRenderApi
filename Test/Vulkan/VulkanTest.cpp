@@ -3281,6 +3281,22 @@ TEST_F(VulkanPipelineTest, RayTracedPrimitivesCastShadows)
         instances[i].instanceId = i + 1;
         instances[i].flags = AccelerationStructureInstanceFlags_DisableTriangleCulling;
     }
+    auto animateInstances = [&](float time)
+    {
+        for (U32 i = 1; i < 7; ++i)
+        {
+            const float phase = float(i) * 0.7f;
+            const float angle = time * (0.5f + 0.1f * float(i));
+            const float c = std::cos(angle), s = std::sin(angle);
+            instances[i].transform[0][0] = c;
+            instances[i].transform[0][2] = s;
+            instances[i].transform[2][0] = -s;
+            instances[i].transform[2][2] = c;
+            instances[i].transform[0][3] = positions[i][0] + 0.45f * (std::sin(time + phase) - std::sin(phase));
+            instances[i].transform[1][3] = positions[i][1] + 0.15f * (1.0f - std::cos(time * 1.2f));
+            instances[i].transform[2][3] = positions[i][2] + 0.4f * std::sin(time * 0.8f);
+        }
+    };
 
     DescriptorTableLayout rayEntries[] = {
         { DescriptorType_ShaderResource, ResourceViewDimension_RayTraceAccelerationStructure, 0, 0, 1 },
@@ -3357,11 +3373,12 @@ TEST_F(VulkanPipelineTest, RayTracedPrimitivesCastShadows)
     memory_arena arena(R_MB(16));
     CommandList list(arena);
     CommandList* lists[] = { &list };
-    std::vector<uint8_t> images[2], hits[2];
-    for (U32 pass = 0; pass < 3; ++pass)
+    std::vector<uint8_t> images[3], hits[3];
+    for (U32 pass = 0; pass < 4; ++pass)
     {
         if (pass) list.reset();
         for (U32 i = 1; i < 7; ++i) instances[i].mask = pass == 1 ? 0 : 0xff;
+        if (pass == 3) animateInstances(1.6f);
         list.begin();
         if (!pass)
             for (U32 i = 0; i < 4; ++i)
@@ -3372,7 +3389,7 @@ TEST_F(VulkanPipelineTest, RayTracedPrimitivesCastShadows)
         list.bindPipeline(rayPipeline);
         list.bindResourceTable(rayViews, sizeof(rayViews));
         list.dispatchRays(width, height, 1);
-        if (pass < 2)
+        if (pass != 2)
         {
             list.transition(image, ResourceState_CopySource);
             list.transition(imageReadback, ResourceState_CopyDestination);
@@ -3385,15 +3402,17 @@ TEST_F(VulkanPipelineTest, RayTracedPrimitivesCastShadows)
         ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
         ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
         ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
-        if (pass < 2)
+        if (pass != 2)
         {
-            images[pass] = readBack(imageReadback, readbackBytes);
-            hits[pass] = readBack(metadata, readbackBytes);
-            ASSERT_EQ(images[pass].size(), readbackBytes);
-            ASSERT_EQ(hits[pass].size(), readbackBytes);
+            const U32 result = pass == 3 ? 2 : pass;
+            images[result] = readBack(imageReadback, readbackBytes);
+            hits[result] = readBack(metadata, readbackBytes);
+            ASSERT_EQ(images[result].size(), readbackBytes);
+            ASSERT_EQ(hits[result].size(), readbackBytes);
         }
     }
-    U32 hitCounts[8] = {}, visiblePixels[8] = {}, planeShadowsRemoved = 0, brighterShadows = 0, highlights = 0;
+    U32 hitCounts[8] = {}, visiblePixels[8] = {}, movedPixels[8] = {};
+    U32 planeShadowsRemoved = 0, brighterShadows = 0, highlights = 0, movedShadows = 0;
     U32 minimumDiffuse[8], maximumDiffuse[8] = {}, minimumBrightness[8], maximumBrightness[8] = {};
     std::fill(std::begin(minimumDiffuse), std::end(minimumDiffuse), 255u);
     std::fill(std::begin(minimumBrightness), std::end(minimumBrightness), 765u);
@@ -3402,11 +3421,16 @@ TEST_F(VulkanPipelineTest, RayTracedPrimitivesCastShadows)
         0.67f + 0.26f + 0.82f, 0.12f + 0.72f + 0.74f };
     for (U32 pixel = 0; pixel < pixelCount; ++pixel)
     {
-        U32 original = 0, unoccluded = 0;
+        U32 original = 0, unoccluded = 0, moved = 0;
         std::memcpy(&original, &hits[0][pixel * sizeof(U32)], sizeof(U32));
         std::memcpy(&unoccluded, &hits[1][pixel * sizeof(U32)], sizeof(U32));
+        std::memcpy(&moved, &hits[2][pixel * sizeof(U32)], sizeof(U32));
         const U32 id = original & 0xff;
         ASSERT_LT(id, 8u);
+        const U32 movedId = moved & 0xff;
+        ASSERT_LT(movedId, 8u);
+        if (id >= 2 && movedId != id) ++movedPixels[id];
+        if (id == 1 && movedId == 1 && ((original ^ moved) & 0x100)) ++movedShadows;
         ++hitCounts[id];
         const U32 diffuse = (original >> 16) & 0xff;
         minimumDiffuse[id] = std::min(minimumDiffuse[id], diffuse);
@@ -3442,9 +3466,13 @@ TEST_F(VulkanPipelineTest, RayTracedPrimitivesCastShadows)
     EXPECT_GT(highlights, 20u) << "The rendered image should contain Phong specular highlights.";
     EXPECT_GT(planeShadowsRemoved, 100u) << "Removing the objects should remove their plane shadows.";
     EXPECT_GT(brighterShadows, 100u) << "Removing occluders should brighten the shadowed plane.";
+    for (U32 id = 2; id < 8; ++id)
+        EXPECT_GT(movedPixels[id], 20u) << "Instance " << id << " should move in the ray-traced image.";
+    EXPECT_GT(movedShadows, 20u) << "Moving the instances should move their plane shadows.";
 
     const auto start = std::chrono::steady_clock::now();
     U32 frames = 0;
+    std::vector<uint8_t> animatedHits;
     while (std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count() < 3.0f && !window->shouldClose())
     {
         pollEvents();
@@ -3457,8 +3485,16 @@ TEST_F(VulkanPipelineTest, RayTracedPrimitivesCastShadows)
         imageView.format = actual.format;
         ResourceView target = backbuffer->asView(imageView);
         ASSERT_NE(target, 0u);
+        const float elapsed = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+        animateInstances(elapsed);
         list.reset();
         list.begin();
+        ASSERT_EQ(list.buildTopLevelAccelerationStructure(top, instances, 7, true), RecluseResult_Ok);
+        list.transition(image, ResourceState_UnorderedAccess);
+        list.transition(metadata, ResourceState_UnorderedAccess);
+        list.bindPipeline(rayPipeline);
+        list.bindResourceTable(rayViews, sizeof(rayViews));
+        list.dispatchRays(width, height, 1);
         list.transition(image, ResourceState_ShaderResource);
         list.transition(backbuffer, ResourceState_RenderTarget);
         list.bindRenderTargets(&target, 1);
@@ -3473,9 +3509,26 @@ TEST_F(VulkanPipelineTest, RayTracedPrimitivesCastShadows)
         ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
         ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
         ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+        if (animatedHits.empty() && elapsed >= 1.0f)
+            animatedHits = readBack(metadata, readbackBytes);
         ++frames;
     }
     EXPECT_GT(frames, 1u);
+    ASSERT_EQ(animatedHits.size(), readbackBytes);
+    U32 animatedMovedPixels[8] = {}, animatedMovedShadows = 0;
+    for (U32 pixel = 0; pixel < pixelCount; ++pixel)
+    {
+        U32 original = 0, animated = 0;
+        std::memcpy(&original, &hits[0][pixel * sizeof(U32)], sizeof(U32));
+        std::memcpy(&animated, &animatedHits[pixel * sizeof(U32)], sizeof(U32));
+        const U32 id = original & 0xff, animatedId = animated & 0xff;
+        ASSERT_LT(animatedId, 8u);
+        if (id >= 2 && animatedId != id) ++animatedMovedPixels[id];
+        if (id == 1 && animatedId == 1 && ((original ^ animated) & 0x100)) ++animatedMovedShadows;
+    }
+    for (U32 id = 2; id < 8; ++id)
+        EXPECT_GT(animatedMovedPixels[id], 20u) << "Instance " << id << " should move during presentation.";
+    EXPECT_GT(animatedMovedShadows, 20u) << "Shadows should move during presentation.";
     EXPECT_EQ(device->freeAccelerationStructure(top), RecluseResult_Ok);
     for (AccelerationStructure* structure : bottom) EXPECT_EQ(device->freeAccelerationStructure(structure), RecluseResult_Ok);
     for (Resource* resource : { vertexBuffer, indexBuffer, image, metadata, imageReadback })

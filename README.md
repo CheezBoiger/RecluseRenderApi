@@ -224,9 +224,11 @@ for `AccelerationStructureTest.rgen`, `.rmiss`, and `.rchit`.
 
 `VulkanPipelineTest.RayTracedPrimitivesCastShadows` builds indexed box, sphere,
 torus, and plane BLASes, instances them in a TLAS, and displays a ray-traced
-Phong-lit scene. It reads back hit IDs and pixels and updates the TLAS to check
-that removing the objects removes their shadows. It requires a working window
-system, Vulkan validation, and ray-tracing support. Run it with
+Phong-lit scene. The six mesh instances move and rotate while the plane stays
+fixed; the test updates the TLAS and traces the scene each frame. It reads back
+hit IDs and pixels to verify object and shadow movement and that removing the
+objects removes their shadows. It requires a working window system, Vulkan
+validation, and ray-tracing support. Run it with
 `RecluseRenderApiTest.exe --gtest_filter=VulkanPipelineTest.RayTracedPrimitivesCastShadows`.
 Regenerate `RaySceneRgen.inc`, `RaySceneRmiss.inc`, and `RaySceneRchit.inc` from
 the corresponding `RayScene` shader sources using the same `glslc` options above.
