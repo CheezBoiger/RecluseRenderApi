@@ -168,7 +168,14 @@ public:
 
     void executeBundles(CommandList** bundles, U32 numBundles);
 
-    ResourceView allocateConstantBuffer(void* constBufData, U32 size);
+    // Allocates a constant buffer of at most 64 KB from command list memory, and returns a view for
+    // resource tables bound by this list (not by other lists or bundles). It is valid until reset.
+    // Write the constants through data before submitting the list, as they are copied to GPU
+    // visible memory at submission. Static lists copy them again on every submission.
+    // Returns zero on failure.
+    ResourceView allocateConstantBuffer(U32 sizeBytes, void** data);
+    // As above, initialized with a copy of constBufData.
+    ResourceView allocateConstantBuffer(const void* constBufData, U32 sizeBytes);
     
     // Allocate a resource table for the command list. This is a table of resources that can be bound to the command list.
     // The allocation is temporary, and will be freed when the command list is reset. The resource table is used to bind resources to the command list.

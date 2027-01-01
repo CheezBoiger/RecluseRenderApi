@@ -54,6 +54,7 @@ enum CommandOpcode : u16
     CommandOpcode_BindVertexBuffer,
     CommandOpcode_BindIndexBuffer,
     CommandOpcode_CopyBuffer,
+    CommandOpcode_AllocateConstantBuffer,
 
     CommandOpcode_Count,
 };
@@ -184,6 +185,16 @@ struct CopyResourceCommand
 {
     Resource*       destination;
     Resource*       source;
+};
+
+// Marks views of command list constant buffers, the rest of the value being the data address.
+// Never set in the addresses used for other views.
+constexpr U64 kCommandConstantBufferViewBit = 1ull << 63;
+
+struct AllocateConstantBufferCommand
+{
+    const void*     data;
+    U32             sizeBytes;
 };
 
 struct BindResourceTableCommand

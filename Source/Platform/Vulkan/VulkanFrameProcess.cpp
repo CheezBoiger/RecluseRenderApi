@@ -372,7 +372,7 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
         StateTracker tracker = { frame.globalContext, cmdBuffer, commandPoolContext, 
             threadContext.descriptorPoolContext,
             m_device->getPipelineSystem(), m_device->getLayoutSystem(), *m_device, familyIndex,
-            frame.frameStream.serial };
+            frame.frameStream.serial, *this };
         if (!cmdBuffer || encoder(chunk, tracker) != VK_SUCCESS)
             encodingFailed.store(true);
 

@@ -3068,3 +3068,97 @@ TEST_F(VulkanPipelineTest, RecordsCopiesInCommandLists)
     ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
     EXPECT_EQ(readBack(readback, kSize), data);
 }
+
+TEST_F(VulkanPipelineTest, DispatchReadsCommandListConstantBuffers)
+{
+    if (!initializeDevice(false, false, true))
+        GTEST_SKIP() << "Vulkan device or validation layer is unavailable.";
+    DescriptorTableLayout entries[] = {
+        { DescriptorType_ConstantBuffer, ResourceViewDimension_Buffer, 2, 1, 2 },
+        { DescriptorType_UnorderedAccess, ResourceViewDimension_Buffer, 2, 1, 1 }
+    };
+    DescriptorLayoutHandle layout = device->createDescriptorLayout(entries, 2);
+    ASSERT_TRUE(layout.isValid());
+    PipelineDescription description(PipelineType_Compute);
+    description.layoutHandle = layout;
+    description.info.compute.cs = makeShaderDescription(descriptorLayoutShader, sizeof(descriptorLayoutShader));
+    Pipeline pipeline = device->createPipeline(description);
+    ASSERT_TRUE(pipeline.isValid());
+
+    Resource::Description bufferDescription = {};
+    bufferDescription.type = ResourceType_Buffer;
+    bufferDescription.width = 16;
+    bufferDescription.memoryUsage = ResourceMemoryUsage_Readback;
+    bufferDescription.usage = ResourceUsage_UnorderedAccess;
+    Resource* output = device->createResource(bufferDescription);
+    Resource* bundleOutput = device->createResource(bufferDescription);
+    ASSERT_TRUE(output && bundleOutput);
+    ResourceViewDescription outputView = {};
+    outputView.type = ResourceViewType_UnorderedAccess;
+    outputView.dimension = ResourceViewDimension_Buffer;
+    outputView.format = ResourceFormat_R32_Uint;
+    outputView.buffer.numElements = 4;
+
+    FrameProcess::Description frameDescription = {};
+    frameDescription.maxFramesInFlight = 2;
+    frameDescription.numCommandListJobThreads = 2;
+    frameProcess = device->createFrameProcess(frameDescription);
+    ASSERT_NE(frameProcess, nullptr);
+
+    memory_arena arena(R_MB(32));
+    CommandList list(arena);
+    CommandList bundle(arena);
+    const uint32_t bundleConstants[4] = { 777, 0, 0, 0 };
+    bundle.begin({ CommandType_Bundle, Instance_Static });
+    bundle.bindPipeline(&pipeline);
+    const ResourceView bundleConstantView = bundle.allocateConstantBuffer(bundleConstants, sizeof(bundleConstants));
+    ResourceView bundleViews[] = { bundleConstantView, bundleConstantView, bundleOutput->asView(outputView) };
+    bundle.bindResourceTable(bundleViews, sizeof(bundleViews));
+    bundle.dispatch(1, 1, 1);
+    bundle.end();
+
+    list.begin({ CommandType_Primary, Instance_Static });
+    list.bindPipeline(&pipeline);
+    void* data = nullptr;
+    const ResourceView constantView = list.allocateConstantBuffer(16, &data);
+    ASSERT_NE(constantView, 0u);
+    ResourceView views[] = { constantView, constantView, output->asView(outputView) };
+    list.bindResourceTable(views, sizeof(views));
+    list.dispatch(1, 1, 1);
+    CommandList* bundles[] = { &bundle };
+    list.executeBundles(bundles, 1);
+    list.end();
+
+    CommandList* lists[] = { &list };
+    // Constants are read at submission, so a static list can be updated between frames.
+    for (const uint32_t value : { 1234u, 5678u, 9012u })
+    {
+        const uint32_t constants[4] = { value, 0, 0, 0 };
+        std::memcpy(data, constants, sizeof(constants));
+        frameProcess->beginFrame({});
+        ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Compute, lists, 1), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+        uint32_t* mapped = static_cast<uint32_t*>(output->map({ 0, 16 }));
+        ASSERT_NE(mapped, nullptr);
+        EXPECT_EQ(mapped[0], value);
+        EXPECT_EQ(output->unmap(mapped, { 0, 0 }), RecluseResult_Ok);
+    }
+    uint32_t* mapped = static_cast<uint32_t*>(bundleOutput->map({ 0, 16 }));
+    ASSERT_NE(mapped, nullptr);
+    EXPECT_EQ(mapped[0], 777u);
+    EXPECT_EQ(bundleOutput->unmap(mapped, { 0, 0 }), RecluseResult_Ok);
+
+    // Another list cannot use the view.
+    CommandList other(arena);
+    other.begin();
+    other.bindPipeline(&pipeline);
+    other.bindResourceTable(views, sizeof(views));
+    other.dispatch(1, 1, 1);
+    other.end();
+    CommandList* otherLists[] = { &other };
+    frameProcess->beginFrame({});
+    EXPECT_EQ(frameProcess->submitCommandLists(CommandQueueType_Compute, otherLists, 1), RecluseResult_Failed);
+    EXPECT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(pipeline), RecluseResult_Ok);
+}

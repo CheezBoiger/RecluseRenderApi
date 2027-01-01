@@ -44,6 +44,7 @@ VkResult VulkanCommandListEncoder::encode(const CommandStreamChunk& chunk, State
         table[CommandOpcode_SetViewport] = &VulkanCommandListEncoder::encodeSetViewport;
         table[CommandOpcode_SetScissor] = &VulkanCommandListEncoder::encodeSetScissor;
         table[CommandOpcode_CopyBuffer] = &VulkanCommandListEncoder::encodeCopyBuffer;
+        table[CommandOpcode_AllocateConstantBuffer] = &VulkanCommandListEncoder::encodeAllocateConstantBuffer;
         table[CommandOpcode_CopyResource] = &VulkanCommandListEncoder::encodeCopyResource;
         return table;
     }();
@@ -363,6 +364,25 @@ void VulkanCommandListEncoder::encodeBindPipeline(const CommandStreamChunk& chun
     m_currentPipeline = pipelineOut;
 }
 
+void VulkanCommandListEncoder::encodeAllocateConstantBuffer(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    const auto* command = reinterpret_cast<const AllocateConstantBufferCommand*>(address + sizeof(CommandHeader));
+    const VkPhysicalDeviceLimits limits = VulkanAdapter::gatherProperties(tracker.device.getAdapter()->get()).limits;
+    TransientAllocation allocation;
+    if (command->sizeBytes <= limits.maxUniformBufferRange)
+        allocation = tracker.frameProcess.allocateTransient(command->sizeBytes,
+            std::max<VkDeviceSize>(limits.minUniformBufferOffsetAlignment, 16));
+    if (!allocation.isValid())
+    {
+        R_ERROR("Vulkan", "Failed to allocate a command list constant buffer.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    std::memcpy(allocation.mappedData, command->data, command->sizeBytes);
+    m_constantBuffers[kCommandConstantBufferViewBit | reinterpret_cast<UPtr>(command->data)] =
+        { allocation.buffer, allocation.offsetBytes, command->sizeBytes };
+}
+
 void VulkanCommandListEncoder::encodeBindResourceTable(const CommandStreamChunk&, UPtr address, StateTracker&)
 {
     const auto* command = reinterpret_cast<const BindResourceTableCommand*>(address + sizeof(CommandHeader));
@@ -567,6 +587,19 @@ bool VulkanCommandListEncoder::bindDescriptors(StateTracker& tracker)
                 images.push_back({});
                 images.back().sampler = sampler;
                 write.pImageInfo = &images.back();
+            }
+            else if (m_resourceTable[binding.tableOffset + element] & kCommandConstantBufferViewBit)
+            {
+                const auto found = m_constantBuffers.find(m_resourceTable[binding.tableOffset + element]);
+                if (found == m_constantBuffers.end() || binding.type != DescriptorType_ConstantBuffer ||
+                    binding.dimension != ResourceViewDimension_Buffer)
+                {
+                    R_ERROR("Vulkan", "Command list constant buffers can only be bound as constant buffers by the list which allocated them.");
+                    m_result = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                buffers.push_back(found->second);
+                write.pBufferInfo = &buffers.back();
             }
             else
             {

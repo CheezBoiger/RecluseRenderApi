@@ -115,6 +115,49 @@ void CommandList::copyResource(Resource* destination, Resource* source)
     m_primaryChunk.sizeBytes += CommandHeader::dataSize<CopyResourceCommand>();
 }
 
+ResourceView CommandList::allocateConstantBuffer(U32 sizeBytes, void** data)
+{
+    constexpr U32 kMaxSizeBytes = 64 * 1024;
+    if (data)
+        *data = nullptr;
+    if (m_status != CommandListStatus_Recording || !data || !sizeBytes || sizeBytes > kMaxSizeBytes)
+    {
+        R_ERROR("RenderApi", "Invalid constant buffer allocation, or the command list is not recording.");
+        return 0;
+    }
+    void* memory = m_resourceAllocator.allocate(sizeBytes, 16);
+    if (!memory)
+    {
+        R_ERROR("RenderApi", "Failed to allocate constant buffer memory.");
+        return 0;
+    }
+
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<AllocateConstantBufferCommand>(), 1u);
+    header->opcode = CommandOpcode_AllocateConstantBuffer;
+    header->size = sizeof(AllocateConstantBufferCommand);
+    AllocateConstantBufferCommand* command = CommandHeader::dataOffset<AllocateConstantBufferCommand>(header);
+    command->data = memory;
+    command->sizeBytes = sizeBytes;
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<AllocateConstantBufferCommand>();
+
+    *data = memory;
+    return kCommandConstantBufferViewBit | reinterpret_cast<UPtr>(memory);
+}
+
+ResourceView CommandList::allocateConstantBuffer(const void* constBufData, U32 sizeBytes)
+{
+    if (!constBufData)
+    {
+        R_ERROR("RenderApi", "Constant buffer data is null.");
+        return 0;
+    }
+    void* data = nullptr;
+    const ResourceView view = allocateConstantBuffer(sizeBytes, &data);
+    if (view)
+        std::memcpy(data, constBufData, sizeBytes);
+    return view;
+}
+
 void CommandList::dispatchMesh(U32 x, U32 y, U32 z)
 {
     CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<DispatchCommand>(), 1u);

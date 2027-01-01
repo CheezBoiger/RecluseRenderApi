@@ -23,6 +23,7 @@ namespace RenderApi {
 namespace Vulkan {
 
 class VulkanSwapchain;
+class VulkanFrameProcess;
 
 struct CommandPoolContext
 {
@@ -119,6 +120,7 @@ struct StateTracker
     const VulkanDevice&                 device;
     uint                                queueFamilyIndex;
     U64                                 frameSerial;
+    VulkanFrameProcess&                 frameProcess;
 };
 
 class VulkanCommandListEncoder
@@ -157,6 +159,7 @@ private:
     void encodeSetScissor(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
 
     void encodeCopyBuffer(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeAllocateConstantBuffer(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeCopyResource(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
 
     bool prepareCopy(const CommandStreamChunk& chunk, StateTracker& tracker, Resource* destination, Resource* source);
@@ -172,6 +175,8 @@ private:
     Bool m_isInRenderPass;
     PipelineOut m_currentPipeline;
     std::vector<ResourceView> m_resourceTable;
+    // Constant buffers allocated by the command list being encoded.
+    std::unordered_map<ResourceView, VkDescriptorBufferInfo> m_constantBuffers;
     std::vector<SamplerId> m_samplerTable;
     U64 m_persistentResourceTable = 0;
     U64 m_persistentSamplerTable = 0;

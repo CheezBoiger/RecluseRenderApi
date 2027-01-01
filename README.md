@@ -77,6 +77,23 @@ For data that lives for a single frame, the Vulkan backend provides
 which is reset when the frame slot is reused. It returns a native `VkBuffer` and
 offset, and is not yet exposed through the renderer API.
 
+## Per-draw constants
+
+`CommandList::allocateConstantBuffer` allocates constants from command list
+memory and returns a view to put in a resource table. No buffer resource needs
+to be created or freed:
+
+```cpp
+void* data = nullptr;
+ResourceView constants = list.allocateConstantBuffer(sizeof(Constants), &data);
+*static_cast<Constants*>(data) = values;
+```
+
+The Vulkan encoder copies the contents to transient memory at submission, so
+finish writing before `submitCommandLists`. The view can only be used in resource
+tables bound by the list (or bundle) which allocated it, and not in persistent
+tables. The data counts against the command list's `resourceSizeBytes`.
+
 ## Copying resources
 
 To fill device-only buffers and textures, create a buffer with

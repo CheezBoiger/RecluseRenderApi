@@ -1,4 +1,5 @@
 #include <iostream>
+#include <cstring>
 
 #include <Recluse/RenderApi/Context.hpp>
 #include <Recluse/RenderApi/CommandList.hpp>
@@ -130,6 +131,35 @@ TEST(CommandListTest, RecordsRayDispatch)
     EXPECT_EQ(command->x, 640u);
     EXPECT_EQ(command->y, 480u);
     EXPECT_EQ(command->z, 2u);
+}
+
+TEST(CommandListTest, AllocatesConstantBuffers)
+{
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    void* data = nullptr;
+    EXPECT_EQ(list.allocateConstantBuffer(16, &data), 0u);
+
+    list.begin();
+    const U32 values[] = { 1, 2, 3, 4 };
+    const ResourceView copied = list.allocateConstantBuffer(values, sizeof(values));
+    const ResourceView written = list.allocateConstantBuffer(16, &data);
+    EXPECT_NE(copied, 0u);
+    EXPECT_NE(written, copied);
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(reinterpret_cast<UPtr>(data) % 16, 0u);
+    EXPECT_EQ(list.allocateConstantBuffer(0, &data), 0u);
+    EXPECT_EQ(data, nullptr);
+    EXPECT_EQ(list.allocateConstantBuffer(64 * 1024 + 1, &data), 0u);
+    EXPECT_EQ(list.allocateConstantBuffer(nullptr, 16), 0u);
+    list.end();
+
+    auto* header = reinterpret_cast<CommandHeader*>(list.getPrimaryChunk().baseAddress + sizeof(CommandHeader));
+    ASSERT_EQ(header->opcode, CommandOpcode_AllocateConstantBuffer);
+    const auto* command = CommandHeader::dataOffset<AllocateConstantBufferCommand>(header);
+    EXPECT_EQ(command->sizeBytes, sizeof(values));
+    EXPECT_NE(command->data, static_cast<const void*>(values));
+    EXPECT_EQ(std::memcmp(command->data, values, sizeof(values)), 0);
 }
 
 TEST(CommandListTest, AllocateTypedTables)
