@@ -15,7 +15,7 @@ namespace RenderApi {
 static CommandList::Id kIdCounter = 0;
 static MutexGuard idCounterGuard("RenderCommandListMutexCounter");
 
-static CommandList::Id getId()
+static CommandList::Id allocateCommandListId()
 {
     // Get the id.
     ScopedLock _(idCounterGuard);
@@ -28,7 +28,7 @@ CommandList::CommandList(memory_arena& arena, size_t listSizeBytes, size_t resou
     , m_arena(arena)
     , m_renderPassAddress(0ull)
 {
-    m_id = getId();
+    m_id = allocateCommandListId();
     UPtr ptr = (UPtr)m_arena.allocate(listSizeBytes);
     R_ASSERT_FORMAT(ptr != 0, "Failed to allocate command memory for command list.");
     m_commandAllocator.initialize(ptr, listSizeBytes);

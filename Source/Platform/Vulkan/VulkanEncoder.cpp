@@ -142,10 +142,21 @@ void VulkanCommandListEncoder::encodeBegin(const CommandStreamChunk& chunk, UPtr
     m_result = vkBeginCommandBuffer(tracker.commandbuffer, &beginInfo);
 }
 
-void VulkanCommandListEncoder::encodeEnd(const CommandStreamChunk&, UPtr, StateTracker& tracker)
+void VulkanCommandListEncoder::encodeEnd(const CommandStreamChunk& chunk, UPtr, StateTracker& tracker)
 {
     endRenderPass(tracker);
     flushBarriers(tracker);
+    if (chunk.type == CommandType_Primary)
+    {
+        // Waiting on a fence doesn't make GPU writes visible to the host, such as shader writes
+        // to mappable buffers. This also covers the writes of executed bundles.
+        VkMemoryBarrier barrier = { };
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(tracker.commandbuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+            0, 1, &barrier, 0, nullptr, 0, nullptr);
+    }
     m_result = vkEndCommandBuffer(tracker.commandbuffer);
 }
 

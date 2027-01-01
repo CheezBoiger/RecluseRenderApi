@@ -39,7 +39,7 @@ pipelineDescription.info.compute.cs = computeShader;
 Pipeline pipeline = device->createPipeline(pipelineDescription);
 
 ResourceView views[] = { uniformBuffer->asCbv(0, bufferSize) };
-commandList.bindPipeline(&pipeline);
+commandList.bindPipeline(pipeline);
 commandList.bindResourceTable(views, sizeof(views));
 commandList.dispatch(1, 1, 1);
 ```
@@ -67,6 +67,11 @@ allocator (256 MB for GPU-only memory, 64 MB for host-visible memory, smaller
 for small heaps). Large resources, and those for which the driver asks for it,
 get a dedicated allocation. Buddy allocation rounds sizes up to a power of two.
 Host-visible blocks stay persistently mapped.
+
+Host-visible memory is always coherent, so no flushing or invalidation is
+needed. To read what the GPU wrote, wait for the frame to finish before reading
+the mapped pointer. The backend records the barrier which makes those writes
+visible to the host.
 
 `freeResource` may be called during rendering and does not stall. The resource
 is destroyed once every frame begun before the call has finished on the GPU.
@@ -142,6 +147,25 @@ pattern. It requires Vulkan ray tracing pipeline support. All three tests requir
 window system and Vulkan validation. Vulkan depth-stencil clears must be recorded in
 a primary command list after binding the depth-stencil attachment; clears in
 render-pass-continuation bundles are not supported.
+
+`VulkanPipelineTest.StaticBundlesAnimateShadowedPrimitives` records three static
+mesh bundles (four boxes, four spheres, and four tori) for each pass, plus a plane
+bundle for the lit pass. It updates bundle-local constants without re-recording
+the bundles, renders a depth-only directional-light shadow map, and samples it
+with 3x3 PCF in the Phong-lit scene. The test checks each mesh bundle's contribution,
+shadows on the plane, and changes in both the scene and shadow map as meshes move,
+then displays the animation for three seconds. It uses two sets of bundles and
+depth images for two frames in flight. Run it with
+`RecluseRenderApiTest.exe --gtest_filter=VulkanPipelineTest.StaticBundlesAnimateShadowedPrimitives`.
+Like the other visual tests, it requires a window system and Vulkan validation.
+
+The scene's embedded shader arrays are regenerated from the test shader directory:
+
+```powershell
+glslc --target-env=vulkan1.2 -mfmt=c StaticBundleScene.vert -o StaticBundleSceneVert.inc
+glslc --target-env=vulkan1.2 -DSHADOW_PASS -mfmt=c StaticBundleScene.vert -o StaticBundleShadowVert.inc
+glslc --target-env=vulkan1.2 -mfmt=c StaticBundleScene.frag -o StaticBundleSceneFrag.inc
+```
 
 For independently owned immutable tables, create a `PersistentResourceTable`
 or `PersistentSamplerTable` from a layout handle and the ordered entries, then

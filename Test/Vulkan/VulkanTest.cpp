@@ -16,6 +16,8 @@
 #include <cmath>
 #include <cstring>
 #include <thread>
+#include <algorithm>
+#include <array>
 
 #include "VulkanPipelineTestShaders.hpp"
 
@@ -65,6 +67,15 @@ const uint32_t checkerboardPhongVertexShader[] =
 ;
 const uint32_t checkerboardPhongFragmentShader[] =
 #include "CheckerboardPhongFrag.inc"
+;
+const uint32_t staticBundleSceneVertexShader[] =
+#include "StaticBundleSceneVert.inc"
+;
+const uint32_t staticBundleShadowVertexShader[] =
+#include "StaticBundleShadowVert.inc"
+;
+const uint32_t staticBundleSceneFragmentShader[] =
+#include "StaticBundleSceneFrag.inc"
 ;
 
 Resource::Description copyBufferDescription(U32 width, ResourceMemoryUsage memoryUsage)
@@ -2199,6 +2210,408 @@ TEST_F(VulkanPipelineTest, RendersCheckerboardPrimitivesWithPhongLighting)
     EXPECT_EQ(device->freeDescriptorLayout(layout), RecluseResult_Ok);
 }
 
+TEST_F(VulkanPipelineTest, StaticBundlesAnimateShadowedPrimitives)
+{
+    if (!initializeDevice(false, false, true))
+        GTEST_SKIP() << "Vulkan device or validation layer is unavailable.";
+    auto windowDeleter = [](Window* window) { if (window) Window::destroy(window); };
+    std::unique_ptr<Window, decltype(windowDeleter)> window(
+        Window::create("Static bundles: moving primitives and shadows", 0, 0, 960, 640), windowDeleter);
+    if (!window)
+        GTEST_SKIP() << "Window system is unavailable.";
+    window->setToCenter();
+    window->show();
+    Swapchain::Description swapchainDescription = {};
+    swapchainDescription.renderWidth = window->getWidth();
+    swapchainDescription.renderHeight = window->getHeight();
+    swapchainDescription.format = ResourceFormat_R8G8B8A8_Unorm;
+    swapchainDescription.numFrames = 2;
+    swapchainDescription.presentMode = Swapchain::PresentMode_VSync;
+    swapchainDescription.windowHandle = window->getNativeHandle();
+    auto swapchainDeleter = [this](Swapchain* swapchain) { if (swapchain) device->freeSwapchain(swapchain); };
+    std::unique_ptr<Swapchain, decltype(swapchainDeleter)> swapchain(device->createSwapchain(swapchainDescription), swapchainDeleter);
+    ASSERT_NE(swapchain, nullptr);
+    ASSERT_TRUE(swapchain->isValid());
+    const auto actual = swapchain->getDescription();
+    const U32 width = actual.renderWidth, height = actual.renderHeight;
+    static constexpr U32 kShadowSize = 1024, kGroups = 3, kPerGroup = 4, kObjects = kGroups * kPerGroup + 1;
+
+    std::vector<PhongVertex> vertices;
+    std::vector<U16> indices;
+    const Mesh meshes[] = {
+        appendBox(vertices, indices, 0.65f),
+        appendSphere(vertices, indices, 0.8f),
+        appendTorus(vertices, indices, 0.6f, 0.24f)
+    };
+    Mesh plane = beginMesh(vertices, indices);
+    appendGrid(vertices, indices, plane, 1, 1, [](float u, float v)
+        { return PhongVertex { { (u * 2 - 1) * 7, -1.4f, (v * 2 - 1) * 7 }, { 0, 1, 0 }, { u, v } }; });
+    Resource::Description buffer = copyBufferDescription(static_cast<U32>(vertices.size() * sizeof(PhongVertex)), ResourceMemoryUsage_Dynamic);
+    buffer.usage = ResourceUsage_VertexBuffer;
+    Resource* vertexBuffer = device->createResource(buffer, vertices.data(), buffer.width);
+    ASSERT_NE(vertexBuffer, nullptr);
+    buffer.width = static_cast<U32>(indices.size() * sizeof(U16));
+    buffer.usage = ResourceUsage_IndexBuffer;
+    Resource* indexBuffer = device->createResource(buffer, indices.data(), buffer.width);
+    ASSERT_NE(indexBuffer, nullptr);
+
+    Resource::Description imageDescription = {};
+    imageDescription.type = ResourceType_Texture2D;
+    imageDescription.width = width;
+    imageDescription.height = height;
+    imageDescription.depthOrArraySize = 1;
+    imageDescription.format = actual.format;
+    imageDescription.usage = ResourceUsage_RenderTarget;
+    Resource* target = device->createResource(imageDescription);
+    ASSERT_NE(target, nullptr);
+    ResourceViewDescription viewDescription = {};
+    viewDescription.type = ResourceViewType_RenderTarget;
+    viewDescription.dimension = ResourceViewDimension_2D;
+    viewDescription.format = actual.format;
+    viewDescription.texture.mipLevelCount = 1;
+    viewDescription.texture.arrayLayerCount = 1;
+    ResourceView targetView = target->asView(viewDescription);
+    ASSERT_NE(targetView, 0u);
+    Resource* depthImages[2] = {}, *shadowImages[2] = {};
+    ResourceView depthViews[2] = {}, shadowDepthViews[2] = {}, shadowSampleViews[2] = {};
+    for (U32 slot = 0; slot < 2; ++slot)
+    {
+        imageDescription.width = width;
+        imageDescription.height = height;
+        imageDescription.format = ResourceFormat_D32_Float;
+        imageDescription.usage = ResourceUsage_DepthStencil;
+        depthImages[slot] = device->createResource(imageDescription);
+        ASSERT_NE(depthImages[slot], nullptr);
+        viewDescription.type = ResourceViewType_DepthStencil;
+        viewDescription.format = imageDescription.format;
+        depthViews[slot] = depthImages[slot]->asView(viewDescription);
+        ASSERT_NE(depthViews[slot], 0u);
+        imageDescription.width = imageDescription.height = kShadowSize;
+        imageDescription.usage = static_cast<ResourceUsage>(ResourceUsage_DepthStencil | ResourceUsage_ShaderResource);
+        shadowImages[slot] = device->createResource(imageDescription);
+        ASSERT_NE(shadowImages[slot], nullptr);
+        shadowDepthViews[slot] = shadowImages[slot]->asView(viewDescription);
+        viewDescription.type = ResourceViewType_ShaderResource;
+        shadowSampleViews[slot] = shadowImages[slot]->asView(viewDescription);
+        ASSERT_NE(shadowDepthViews[slot], 0u);
+        ASSERT_NE(shadowSampleViews[slot], 0u);
+    }
+    SamplerDescription samplerDescription = {};
+    samplerDescription.addressModeU = samplerDescription.addressModeV = samplerDescription.addressModeW = SamplerAddressMode_ClampToEdge;
+    samplerDescription.minFilter = samplerDescription.magFilter = Filter_Nearest;
+    samplerDescription.mipMapMode = SamplerMipMapMode_Nearest;
+    SamplerId sampler = device->createSampler(samplerDescription);
+    ASSERT_NE(sampler, 0u);
+
+    DescriptorTableLayout entries[] = {
+        { DescriptorType_ConstantBuffer, ResourceViewDimension_Buffer, 0, 0, 1 },
+        { DescriptorType_ShaderResource, ResourceViewDimension_2D, 0, 0, 1 },
+        { DescriptorType_Sampler, ResourceViewDimension_Unknown, 0, 0, 1 }
+    };
+    DescriptorLayoutHandle sceneLayout = device->createDescriptorLayout(entries, 3);
+    DescriptorLayoutHandle shadowLayout = device->createDescriptorLayout(entries, 1);
+    ASSERT_TRUE(sceneLayout.isValid());
+    ASSERT_TRUE(shadowLayout.isValid());
+    VertexAttribute attributes[2] = {};
+    attributes[0].location = 0;
+    attributes[0].format = ResourceFormat_R32G32B32_Float;
+    attributes[1].location = 1;
+    attributes[1].offsetBytes = offsetof(PhongVertex, normal);
+    attributes[1].format = ResourceFormat_R32G32B32_Float;
+    VertexInputLayout inputLayout = {};
+    inputLayout.numVertexBindings = 1;
+    inputLayout.vertexBindings[0] = { 0, sizeof(PhongVertex), InputRate_PerVertex, attributes, 2 };
+    VertexInputLayout shadowInputLayout = inputLayout;
+    shadowInputLayout.vertexBindings[0].numVertexAttributes = 1;
+    RasterState raster = {};
+    raster.cullMode = CullMode_None;
+    raster.frontFace = FrontFace_Clockwise;
+    raster.polygonMode = PolygonMode_Fill;
+    raster.lineWidth = 1.0f;
+    DepthStencil depthStencil = {};
+    depthStencil.depthTestEnable = depthStencil.depthWriteEnable = true;
+    depthStencil.depthCompareOp = CompareOp_Less;
+    depthStencil.maxDepthBounds = 1.0f;
+    PipelineDescription graphics(PipelineType_Graphics);
+    graphics.layoutHandle = sceneLayout;
+    graphics.info.graphics.vs = makeShaderDescription(staticBundleSceneVertexShader, sizeof(staticBundleSceneVertexShader));
+    graphics.info.graphics.ps = makeShaderDescription(staticBundleSceneFragmentShader, sizeof(staticBundleSceneFragmentShader));
+    graphics.info.graphics.numColorAttachments = 1;
+    graphics.info.graphics.colorAttachmentFormats[0] = actual.format;
+    graphics.info.graphics.vertexInputLayout = &inputLayout;
+    graphics.info.graphics.rasterState = &raster;
+    graphics.info.graphics.depthStencilState = &depthStencil;
+    graphics.info.graphics.depthStencilFormat = ResourceFormat_D32_Float;
+    graphics.info.graphics.topology = Topology_TriangleList;
+    Pipeline scenePipeline = device->createPipeline(graphics);
+    ASSERT_TRUE(scenePipeline.isValid());
+    graphics.layoutHandle = shadowLayout;
+    graphics.info.graphics.vs = makeShaderDescription(staticBundleShadowVertexShader, sizeof(staticBundleShadowVertexShader));
+    graphics.info.graphics.ps = {};
+    graphics.info.graphics.numColorAttachments = 0;
+    graphics.info.graphics.vertexInputLayout = &shadowInputLayout;
+    Pipeline shadowPipeline = device->createPipeline(graphics);
+    ASSERT_TRUE(shadowPipeline.isValid());
+
+    FrameProcess::Description frameDescription = {};
+    frameDescription.maxFramesInFlight = 2;
+    frameDescription.numCommandListJobThreads = 3;
+    frameProcess = device->createFrameProcess(frameDescription);
+    ASSERT_NE(frameProcess, nullptr);
+    memory_arena arena(R_MB(32));
+    struct ObjectConstants { float placement[4]; float parameters[4]; float tint[4]; };
+    ObjectConstants* constants[2][2][kObjects] = {};
+    std::array<std::unique_ptr<CommandList>, kGroups> shadowBundles[2];
+    std::array<std::unique_ptr<CommandList>, kGroups + 1> sceneBundles[2];
+    std::vector<CommandStreamChunk> originalChunks;
+    std::vector<std::vector<uint8_t>> originalCommands;
+    const auto recordBundle = [&](CommandList& bundle, U32 slot, bool shadow, U32 group)
+    {
+        bundle.begin({ CommandType_Bundle, Instance_Static });
+        const float w = shadow ? float(kShadowSize) : float(width), h = shadow ? float(kShadowSize) : float(height);
+        bundle.setViewport({ 0, 0, w, h, 0, 1 });
+        bundle.setScissor({ 0, 0, w, h });
+        bundle.bindPipeline(shadow ? shadowPipeline : scenePipeline);
+        bundle.bindVertexBuffer(0, vertexBuffer, 0);
+        bundle.bindIndexBuffer(indexBuffer, IndexType_Unsigned16, 0);
+        if (!shadow)
+            bundle.bindSamplerTable(&sampler, sizeof(sampler), Instance_Static);
+        const U32 first = group * kPerGroup;
+        const U32 count = group == kGroups ? 1 : kPerGroup;
+        const Mesh& mesh = group == kGroups ? plane : meshes[group];
+        for (U32 i = first; i < first + count; ++i)
+        {
+            void* data = nullptr;
+            ResourceView table[] = { bundle.allocateConstantBuffer(sizeof(ObjectConstants), &data), shadowSampleViews[slot] };
+            ASSERT_NE(table[0], 0u);
+            ASSERT_NE(data, nullptr);
+            constants[slot][shadow ? 1 : 0][i] = static_cast<ObjectConstants*>(data);
+            bundle.bindResourceTable(table, sizeof(ResourceView) * (shadow ? 1 : 2), Instance_Static);
+            bundle.drawIndexedInstanced(mesh.indexCount, 1, mesh.firstIndex, mesh.vertexOffset, 0);
+        }
+        bundle.end();
+        ASSERT_NE(bundle.getId(), CommandList::kBadId);
+        for (const auto& chunk : originalChunks)
+            ASSERT_NE(bundle.getId(), chunk.id) << "Each bundle needs a distinct command-list ID.";
+        originalChunks.push_back(bundle.getPrimaryChunk());
+        const auto& chunk = bundle.getPrimaryChunk();
+        const auto* commands = reinterpret_cast<const uint8_t*>(chunk.baseAddress);
+        originalCommands.emplace_back(commands, commands + chunk.sizeBytes);
+    };
+    for (U32 slot = 0; slot < 2; ++slot)
+    {
+        for (U32 group = 0; group < kGroups; ++group)
+        {
+            shadowBundles[slot][group].reset(new CommandList(arena, R_KB(16), R_KB(8)));
+            ASSERT_NO_FATAL_FAILURE(recordBundle(*shadowBundles[slot][group], slot, true, group));
+        }
+        for (U32 group = 0; group <= kGroups; ++group)
+        {
+            sceneBundles[slot][group].reset(new CommandList(arena, R_KB(16), R_KB(8)));
+            ASSERT_NO_FATAL_FAILURE(recordBundle(*sceneBundles[slot][group], slot, false, group));
+        }
+    }
+    const auto updateConstants = [&](U32 slot, float time, bool shadows)
+    {
+        const float colors[kGroups][3] = { {0.85f, 0.22f, 0.12f}, {0.16f, 0.7f, 0.28f}, {0.15f, 0.35f, 0.9f} };
+        for (U32 i = 0; i < kObjects; ++i)
+        {
+            ObjectConstants value = {};
+            value.parameters[1] = float(width) / float(height);
+            value.parameters[2] = shadows ? 1.0f : 0.0f;
+            value.placement[3] = 1.0f;
+            if (i == kObjects - 1)
+                value.tint[0] = value.tint[1] = value.tint[2] = 0.65f;
+            else
+            {
+                const U32 group = i / kPerGroup, column = i % kPerGroup;
+                const float phase = float(i) * 0.7f;
+                value.placement[0] = (float(column) - 1.5f) * 2.7f + 0.35f * std::sin(time + phase);
+                value.placement[1] = 0.2f + 0.3f * std::sin(time * 1.7f + phase);
+                value.placement[2] = (float(group) - 1.0f) * 3.0f + 0.3f * std::cos(time + phase);
+                value.parameters[0] = time + phase;
+                value.parameters[3] = group == 2 ? 0.7f + 0.3f * std::sin(time + phase) : 0.3f;
+                std::copy_n(colors[group], 3, value.tint);
+            }
+            *constants[slot][0][i] = value;
+            if (i != kObjects - 1)
+                *constants[slot][1][i] = value;
+        }
+    };
+
+    const U32 colorBytes = width * height * 4, shadowBytes = kShadowSize * kShadowSize * sizeof(float);
+    Resource* colorReadback = device->createResource(copyBufferDescription(colorBytes, ResourceMemoryUsage_Readback));
+    Resource* shadowReadback = device->createResource(copyBufferDescription(shadowBytes, ResourceMemoryUsage_Readback));
+    ASSERT_NE(colorReadback, nullptr);
+    ASSERT_NE(shadowReadback, nullptr);
+    CommandList list(arena);
+    CommandList* lists[] = { &list };
+    U32 frameNumber = 0;
+    const auto recordScene = [&](U32 slot, Resource* color, ResourceView colorView, int omittedGroup, bool readback)
+    {
+        list.reset();
+        list.begin();
+        list.transition(shadowImages[slot], ResourceState_DepthStencilWrite);
+        list.bindRenderTargets(nullptr, 0, shadowDepthViews[slot]);
+        list.clearDepthStencil(ClearFlag_Depth, 1, 0, {0, 0, float(kShadowSize), float(kShadowSize)});
+        CommandList* casters[kGroups] = {};
+        U32 casterCount = 0;
+        for (U32 group = 0; group < kGroups; ++group)
+            if (int(group) != omittedGroup) casters[casterCount++] = shadowBundles[slot][group].get();
+        list.executeBundles(casters, casterCount);
+        list.transition(shadowImages[slot], ResourceState_ShaderResource);
+        list.transition(color, ResourceState_RenderTarget);
+        list.transition(depthImages[slot], ResourceState_DepthStencilWrite);
+        list.bindRenderTargets(&colorView, 1, depthViews[slot]);
+        const float clear[] = {0.03f, 0.04f, 0.06f, 1};
+        const Rect extent = {0, 0, float(width), float(height)};
+        list.clearRenderTarget(0, clear, extent);
+        list.clearDepthStencil(ClearFlag_Depth, 1, 0, extent);
+        CommandList* visible[kGroups + 1] = {};
+        U32 visibleCount = 0;
+        for (U32 group = 0; group <= kGroups; ++group)
+            if (int(group) != omittedGroup) visible[visibleCount++] = sceneBundles[slot][group].get();
+        list.executeBundles(visible, visibleCount);
+        if (readback)
+        {
+            list.transition(color, ResourceState_CopySource);
+            list.transition(colorReadback, ResourceState_CopyDestination);
+            list.copyResource(colorReadback, color);
+            list.transition(shadowImages[slot], ResourceState_CopySource);
+            list.transition(shadowReadback, ResourceState_CopyDestination);
+            list.copyResource(shadowReadback, shadowImages[slot]);
+        }
+        else
+            list.transition(color, ResourceState_Present);
+        list.end();
+    };
+    const auto renderOffscreen = [&](float time, bool shadows, int omittedGroup, std::vector<uint8_t>& pixels, std::vector<float>& depths)
+    {
+        frameProcess->beginFrame({});
+        const U32 slot = ++frameNumber % 2;
+        updateConstants(slot, time, shadows);
+        recordScene(slot, target, targetView, omittedGroup, true);
+        ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+        void* mapped = colorReadback->map({0, colorBytes});
+        ASSERT_NE(mapped, nullptr);
+        pixels.resize(colorBytes);
+        std::memcpy(pixels.data(), mapped, colorBytes);
+        ASSERT_EQ(colorReadback->unmap(mapped, {0, 0}), RecluseResult_Ok);
+        mapped = shadowReadback->map({0, shadowBytes});
+        ASSERT_NE(mapped, nullptr);
+        depths.resize(kShadowSize * kShadowSize);
+        std::memcpy(depths.data(), mapped, shadowBytes);
+        ASSERT_EQ(shadowReadback->unmap(mapped, {0, 0}), RecluseResult_Ok);
+    };
+    std::vector<uint8_t> first, unshadowed, changed;
+    std::vector<float> firstDepths, depths;
+    ASSERT_NO_FATAL_FAILURE(renderOffscreen(0, true, -1, first, firstDepths));
+    ASSERT_NO_FATAL_FAILURE(renderOffscreen(0, true, -1, changed, depths));
+    EXPECT_EQ(std::memcmp(first.data(), changed.data(), colorBytes), 0) << "Both frame slots must replay the same scene.";
+    EXPECT_EQ(std::memcmp(firstDepths.data(), depths.data(), shadowBytes), 0) << "Both frame slots must replay the same shadow pass.";
+    ASSERT_NO_FATAL_FAILURE(renderOffscreen(0, false, -1, unshadowed, depths));
+    U32 shadowedPlanePixels = 0, litPlanePixels = 0;
+    for (U32 i = 0; i < colorBytes; i += 4)
+    {
+        if (unshadowed[i] == unshadowed[i + 1] && unshadowed[i + 1] == unshadowed[i + 2] && unshadowed[i] > 100)
+        {
+            if (int(unshadowed[i]) - first[i] > 25) ++shadowedPlanePixels;
+            if (std::abs(int(unshadowed[i]) - first[i]) < 3) ++litPlanePixels;
+        }
+    }
+    EXPECT_GT(shadowedPlanePixels, 500u) << "The plane must receive shadows from the mesh bundles.";
+    EXPECT_GT(litPlanePixels, 5000u) << "The shadow pass must not darken the entire plane.";
+    U32 coveredDepths = 0, clearDepths = 0, invalidDepths = 0;
+    for (float depth : firstDepths)
+    {
+        if (!std::isfinite(depth) || depth < 0 || depth > 1) ++invalidDepths;
+        else if (depth < 0.99f) ++coveredDepths;
+        else ++clearDepths;
+    }
+    EXPECT_EQ(invalidDepths, 0u);
+    EXPECT_GT(coveredDepths, 1000u);
+    EXPECT_GT(clearDepths, 10000u);
+    for (U32 group = 0; group <= kGroups; ++group)
+    {
+        ASSERT_NO_FATAL_FAILURE(renderOffscreen(0, true, int(group), changed, depths));
+        U32 different = 0;
+        for (U32 i = 0; i < colorBytes; i += 4)
+            if (std::abs(int(first[i]) - changed[i]) + std::abs(int(first[i + 1]) - changed[i + 1]) + std::abs(int(first[i + 2]) - changed[i + 2]) > 30)
+                ++different;
+        EXPECT_GT(different, 500u) << "Scene bundle " << group << " did not contribute to the scene.";
+        if (group < kGroups)
+        {
+            U32 differentDepths = 0;
+            for (U32 i = 0; i < depths.size(); ++i)
+                if (std::abs(firstDepths[i] - depths[i]) > 0.002f) ++differentDepths;
+            EXPECT_GT(differentDepths, 200u) << "Mesh bundle " << group << " did not cast shadows.";
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(renderOffscreen(1.5f, true, -1, changed, depths));
+    U32 movingPixels = 0, movingDepths = 0;
+    for (U32 i = 0; i < colorBytes; i += 4)
+        if (std::abs(int(first[i]) - changed[i]) + std::abs(int(first[i + 1]) - changed[i + 1]) + std::abs(int(first[i + 2]) - changed[i + 2]) > 30)
+            ++movingPixels;
+    for (U32 i = 0; i < depths.size(); ++i)
+        if (std::abs(firstDepths[i] - depths[i]) > 0.002f) ++movingDepths;
+    EXPECT_GT(movingPixels, 1000u) << "Updating constants must animate the recorded static bundles.";
+    EXPECT_GT(movingDepths, 1000u) << "The shadow casters must move with the visible meshes.";
+
+    const auto start = std::chrono::steady_clock::now();
+    U32 frames = 0;
+    while (std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count() < 3.0f && !window->shouldClose())
+    {
+        pollEvents();
+        if (window->isMinimized())
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+        FrameProcess::FrameDescription frame = {};
+        frame.swapchain = swapchain.get();
+        frameProcess->beginFrame(frame);
+        const U32 slot = ++frameNumber % 2;
+        updateConstants(slot, std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count(), true);
+        Resource* backbuffer = swapchain->currentBackbuffer();
+        viewDescription.type = ResourceViewType_RenderTarget;
+        viewDescription.format = actual.format;
+        ResourceView backbufferView = backbuffer->asView(viewDescription);
+        ASSERT_NE(backbufferView, 0u);
+        recordScene(slot, backbuffer, backbufferView, -1, false);
+        ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ++frames;
+    }
+    EXPECT_GT(frames, 1u);
+    ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+    U32 chunkIndex = 0;
+    const auto checkUnchanged = [&](const CommandList& bundle)
+    {
+        const CommandStreamChunk& original = originalChunks[chunkIndex];
+        const auto current = bundle.getPrimaryChunk();
+        EXPECT_EQ(current.baseAddress, original.baseAddress);
+        ASSERT_EQ(current.sizeBytes, original.sizeBytes);
+        EXPECT_EQ(current.instance, Instance_Static);
+        EXPECT_EQ(std::memcmp(reinterpret_cast<const void*>(current.baseAddress), originalCommands[chunkIndex].data(), current.sizeBytes), 0)
+            << "Static bundles must remain recorded while their constants change.";
+        ++chunkIndex;
+    };
+    for (U32 slot = 0; slot < 2; ++slot)
+    {
+        for (const auto& bundle : shadowBundles[slot]) checkUnchanged(*bundle);
+        for (const auto& bundle : sceneBundles[slot]) checkUnchanged(*bundle);
+    }
+    for (Resource* resource : {vertexBuffer, indexBuffer, target, colorReadback, shadowReadback, depthImages[0], depthImages[1], shadowImages[0], shadowImages[1]})
+        EXPECT_EQ(device->freeResource(resource), RecluseResult_Ok);
+    EXPECT_EQ(device->freeSampler(sampler), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(scenePipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(shadowPipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(sceneLayout), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(shadowLayout), RecluseResult_Ok);
+}
+
 TEST_F(VulkanPipelineTest, RotatingIndexedBox)
 {
     runRotatingBox(false);
@@ -2776,10 +3189,15 @@ TEST(VulkanTest, CreateDevice)
 
         R_WARN("Frame", "Delta: %f fps", 1.0f / tick.delta());
         pollEvents();
+        if (window->shouldClose())
+            break;
         i++;
 
         if (i == 100)
+        {
             window->close();
+            break;
+        }
 
         if (window->isMinimized())
             continue;
@@ -2829,8 +3247,11 @@ TEST(VulkanTest, CreateDevice)
         commandlist1.end();
 
         CommandList* commandlists[] = { &commandlist0, &commandlist1 };
-        frameProcessor->submitCommandLists(CommandQueueType_Graphics, commandlists, 2);
-        device->processFrame(frameProcessor->endFrame());
+        EXPECT_EQ(frameProcessor->submitCommandLists(CommandQueueType_Graphics, commandlists, 2), RecluseResult_Ok);
+        ResultCode result = device->processFrame(frameProcessor->endFrame());
+        EXPECT_EQ(result, RecluseResult_Ok);
+        if (result != RecluseResult_Ok)
+            break;
     }
 
     frameProcessor->waitIdle();
