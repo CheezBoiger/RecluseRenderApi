@@ -89,6 +89,21 @@ const uint32_t staticBundleSceneFragmentShader[] =
 const uint32_t mandelbrotShader[] =
 #include "MandelbrotComp.inc"
 ;
+const uint32_t refractionRaygenShader[] =
+#include "RefractionSceneRgen.inc"
+;
+const uint32_t refractionClosestHitShader[] =
+#include "RefractionSceneRchit.inc"
+;
+const uint32_t environmentMapVertexShader[] =
+#include "EnvironmentMapVert.inc"
+;
+const uint32_t environmentMapFragmentShader[] =
+#include "EnvironmentMapFrag.inc"
+;
+const uint32_t environmentSkyFragmentShader[] =
+#include "EnvironmentSkyFrag.inc"
+;
 
 // Matches the View constant block in Mandelbrot.comp.
 struct MandelbrotView
@@ -262,6 +277,106 @@ Mesh appendTorus(std::vector<PhongVertex>& vertices, std::vector<U16>& indices, 
                 { n[0], n[1], n[2] }, { 4.0f * u, v } };
         });
     return mesh;
+}
+
+constexpr float kTorusMajorRadius = 1.2f; // Also in RefractionScene.rchit.
+constexpr float kTorusMinorRadius = 0.45f;
+constexpr float kPlaneHalfSize = 8.0f;
+
+// meshes[0] is the floor plane and meshes[1] the torus.
+void appendPlaneAndTorus(std::vector<PhongVertex>& vertices, std::vector<U16>& indices, Mesh (&meshes)[2])
+{
+    meshes[0] = beginMesh(vertices, indices);
+    appendGrid(vertices, indices, meshes[0], 1, 1, [](float u, float v) {
+        return PhongVertex { { (u * 2 - 1) * kPlaneHalfSize, 0, (v * 2 - 1) * kPlaneHalfSize }, { 0, 1, 0 }, { u, v } };
+    });
+    meshes[1] = appendTorus(vertices, indices, kTorusMajorRadius, kTorusMinorRadius);
+}
+
+// Object-to-world transform of a torus which spins and tumbles above the plane.
+void torusTransform(float time, float (&transform)[3][4])
+{
+    const float spin = 0.8f * time, tilt = -0.9f + 0.4f * std::sin(0.9f * time);
+    const float cs = std::cos(spin), ss = std::sin(spin), ct = std::cos(tilt), st = std::sin(tilt);
+    const float result[3][4] = {
+        { cs, ss * st, ss * ct, 0 },
+        { 0, ct, -st, 1.8f + 0.12f * std::sin(1.5f * time) },
+        { -ss, cs * st, cs * ct, 0 }
+    };
+    std::memcpy(transform, result, sizeof(result));
+}
+
+struct Float3 { float x, y, z; };
+Float3 operator+(Float3 a, Float3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+Float3 operator-(Float3 a, Float3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+Float3 operator*(Float3 a, float s) { return { a.x * s, a.y * s, a.z * s }; }
+float dot(Float3 a, Float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Float3 normalize(Float3 a) { return a * (1.0f / std::sqrt(dot(a, a))); }
+
+constexpr U32 kEnvironmentFaceSize = 128;
+
+// Each cube face (+X, -X, +Y, -Y, +Z, -Z) is a checkerboard with its own color.
+std::array<uint8_t, 3> environmentColor(U32 face, float s, float t)
+{
+    const uint8_t base[6][3] = {
+        { 230, 60, 50 }, { 40, 200, 210 }, { 70, 120, 240 }, { 150, 100, 50 }, { 60, 200, 70 }, { 220, 80, 200 }
+    };
+    const bool dark = (static_cast<int>(s * 8) + static_cast<int>(t * 8)) & 1;
+    std::array<uint8_t, 3> color = {};
+    for (U32 channel = 0; channel < 3; ++channel)
+        color[channel] = dark ? base[face][channel] / 2 : base[face][channel];
+    return color;
+}
+
+// CPU reference for a cube map lookup, following the Vulkan face selection rules.
+std::array<uint8_t, 3> sampleEnvironment(Float3 d, U32* selectedFace = nullptr)
+{
+    const float ax = std::fabs(d.x), ay = std::fabs(d.y), az = std::fabs(d.z);
+    U32 face;
+    float sc, tc, major;
+    if (ax >= ay && ax >= az)
+    {
+        face = d.x > 0 ? 0 : 1; major = ax; sc = d.x > 0 ? -d.z : d.z; tc = -d.y;
+    }
+    else if (ay >= az)
+    {
+        face = d.y > 0 ? 2 : 3; major = ay; sc = d.x; tc = d.y > 0 ? d.z : -d.z;
+    }
+    else
+    {
+        face = d.z > 0 ? 4 : 5; major = az; sc = d.z > 0 ? d.x : -d.x; tc = -d.y;
+    }
+    if (selectedFace)
+        *selectedFace = face;
+    return environmentColor(face, 0.5f * (sc / major + 1.0f), 0.5f * (tc / major + 1.0f));
+}
+
+// Sphere traces a ray against the torus, both in object space.
+bool intersectTorus(Float3 origin, Float3 direction, Float3& normal)
+{
+    float distance = 0.0f;
+    for (U32 step = 0; step < 256 && distance < 30.0f; ++step)
+    {
+        const Float3 p = origin + direction * distance;
+        const float radial = std::sqrt(p.x * p.x + p.z * p.z);
+        const float q = radial - kTorusMajorRadius;
+        const float surface = std::sqrt(q * q + p.y * p.y) - kTorusMinorRadius;
+        if (surface < 0.0001f)
+        {
+            normal = normalize(p - Float3 { p.x, 0, p.z } * (kTorusMajorRadius / radial));
+            return true;
+        }
+        distance += surface;
+    }
+    return false;
+}
+
+int colorDifference(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, U32 pixel)
+{
+    int difference = 0;
+    for (U32 channel = 0; channel < 3; ++channel)
+        difference = std::max(difference, std::abs(int(a[pixel * 4 + channel]) - int(b[pixel * 4 + channel])));
+    return difference;
 }
 
 class VulkanPipelineTest : public ::testing::Test
@@ -3538,6 +3653,640 @@ TEST_F(VulkanPipelineTest, RayTracedPrimitivesCastShadows)
     EXPECT_EQ(device->freePipeline(presentPipeline), RecluseResult_Ok);
     EXPECT_EQ(device->freeDescriptorLayout(rayLayout), RecluseResult_Ok);
     EXPECT_EQ(device->freeDescriptorLayout(presentLayout), RecluseResult_Ok);
+}
+
+TEST_F(VulkanPipelineTest, RayTracedAnimatedTorusRefraction)
+{
+    if (!initializeDevice(false, true, true))
+        GTEST_SKIP() << "Vulkan validation or ray tracing pipeline support is unavailable.";
+    auto windowDeleter = [](Window* window) { if (window) Window::destroy(window); };
+    std::unique_ptr<Window, decltype(windowDeleter)> window(
+        Window::create("Ray traced refraction", 0, 0, 800, 600), windowDeleter);
+    if (!window) GTEST_SKIP() << "Window system is unavailable.";
+    window->setToCenter();
+    window->show();
+    Swapchain::Description swapchainDescription = {};
+    swapchainDescription.renderWidth = window->getWidth();
+    swapchainDescription.renderHeight = window->getHeight();
+    swapchainDescription.format = ResourceFormat_R8G8B8A8_Unorm;
+    swapchainDescription.numFrames = 2;
+    swapchainDescription.presentMode = Swapchain::PresentMode_VSync;
+    swapchainDescription.windowHandle = window->getNativeHandle();
+    auto swapchainDeleter = [this](Swapchain* value) { if (value) device->freeSwapchain(value); };
+    std::unique_ptr<Swapchain, decltype(swapchainDeleter)> swapchain(device->createSwapchain(swapchainDescription), swapchainDeleter);
+    ASSERT_NE(swapchain, nullptr);
+    ASSERT_TRUE(swapchain->isValid());
+    const auto actual = swapchain->getDescription();
+    const U32 width = actual.renderWidth, height = actual.renderHeight;
+    const U32 pixelCount = width * height, readbackBytes = pixelCount * sizeof(U32);
+
+    std::vector<PhongVertex> vertices;
+    std::vector<U16> indices;
+    Mesh meshes[2];
+    appendPlaneAndTorus(vertices, indices, meshes);
+    Resource::Description buffer = {};
+    buffer.type = ResourceType_Buffer;
+    buffer.memoryUsage = ResourceMemoryUsage_Dynamic;
+    buffer.usage = ResourceUsage_AccelerationStructureBuildInput;
+    buffer.width = static_cast<U32>(vertices.size() * sizeof(PhongVertex));
+    Resource* vertexBuffer = device->createResource(buffer, vertices.data(), buffer.width);
+    ASSERT_NE(vertexBuffer, nullptr);
+    buffer.width = static_cast<U32>(indices.size() * sizeof(U16));
+    Resource* indexBuffer = device->createResource(buffer, indices.data(), buffer.width);
+    ASSERT_NE(indexBuffer, nullptr);
+
+    AccelerationStructureTriangles geometries[2] = {};
+    AccelerationStructure* bottom[2] = {};
+    for (U32 i = 0; i < 2; ++i)
+    {
+        auto& geometry = geometries[i];
+        geometry.vertices = vertexBuffer;
+        geometry.vertexOffsetBytes = U64(meshes[i].vertexOffset) * sizeof(PhongVertex);
+        geometry.vertexCount = (i == 1 ? static_cast<U32>(vertices.size()) : meshes[1].vertexOffset) - meshes[i].vertexOffset;
+        geometry.vertexStrideBytes = sizeof(PhongVertex);
+        geometry.indices = indexBuffer;
+        geometry.indexOffsetBytes = U64(meshes[i].firstIndex) * sizeof(U16);
+        geometry.indexCount = meshes[i].indexCount;
+        geometry.indexType = IndexType_Unsigned16;
+        geometry.flags = AccelerationStructureGeometryFlags_Opaque;
+        AccelerationStructureDescription description = {};
+        description.geometries = &geometry;
+        description.geometryCount = 1;
+        bottom[i] = device->createAccelerationStructure(description);
+        ASSERT_NE(bottom[i], nullptr);
+    }
+    AccelerationStructureDescription topDescription = {};
+    topDescription.type = AccelerationStructureType_TopLevel;
+    topDescription.flags = AccelerationStructureBuildFlags_AllowUpdate;
+    topDescription.maxInstanceCount = 2;
+    AccelerationStructure* top = device->createAccelerationStructure(topDescription);
+    ASSERT_NE(top, nullptr);
+    AccelerationStructureInstance instances[2] = {};
+    for (U32 i = 0; i < 2; ++i)
+    {
+        instances[i].bottomLevel = bottom[i];
+        for (U32 axis = 0; axis < 3; ++axis)
+            instances[i].transform[axis][axis] = 1;
+        instances[i].instanceId = i + 1;
+        instances[i].mask = 0xff;
+        instances[i].flags = AccelerationStructureInstanceFlags_DisableTriangleCulling;
+    }
+
+    DescriptorTableLayout rayEntries[] = {
+        { DescriptorType_ShaderResource, ResourceViewDimension_RayTraceAccelerationStructure, 0, 0, 1 },
+        { DescriptorType_UnorderedAccess, ResourceViewDimension_2D, 0, 0, 1 },
+        { DescriptorType_UnorderedAccess, ResourceViewDimension_Buffer, 0, 0, 1 },
+        { DescriptorType_ConstantBuffer, ResourceViewDimension_Buffer, 0, 0, 1 }
+    };
+    DescriptorLayoutHandle rayLayout = device->createDescriptorLayout(rayEntries, 4);
+    ASSERT_TRUE(rayLayout.isValid());
+    PipelineDescription ray(PipelineType_RayTrace);
+    ray.layoutHandle = rayLayout;
+    ray.info.raytrace.raygen = makeShaderDescription(refractionRaygenShader, sizeof(refractionRaygenShader));
+    ray.info.raytrace.miss = makeShaderDescription(raySceneMissShader, sizeof(raySceneMissShader));
+    ray.info.raytrace.closesthit = makeShaderDescription(refractionClosestHitShader, sizeof(refractionClosestHitShader));
+    ray.info.raytrace.maxRecursionDepth = 1;
+    Pipeline rayPipeline = device->createPipeline(ray);
+    ASSERT_TRUE(rayPipeline.isValid());
+    DescriptorTableLayout presentEntries[] = {
+        { DescriptorType_ShaderResource, ResourceViewDimension_2D, 0, 0, 1 },
+        { DescriptorType_Sampler, ResourceViewDimension_Unknown, 0, 0, 1 }
+    };
+    DescriptorLayoutHandle presentLayout = device->createDescriptorLayout(presentEntries, 2);
+    ASSERT_TRUE(presentLayout.isValid());
+    PipelineDescription present(PipelineType_Graphics);
+    present.layoutHandle = presentLayout;
+    present.info.graphics.vs = makeShaderDescription(descriptorDrawVertexShader, sizeof(descriptorDrawVertexShader));
+    present.info.graphics.ps = makeShaderDescription(rayBoxPresentShader, sizeof(rayBoxPresentShader));
+    present.info.graphics.numColorAttachments = 1;
+    present.info.graphics.colorAttachmentFormats[0] = actual.format;
+    present.info.graphics.topology = Topology_TriangleList;
+    Pipeline presentPipeline = device->createPipeline(present);
+    ASSERT_TRUE(presentPipeline.isValid());
+
+    Resource::Description imageDescription = {};
+    imageDescription.type = ResourceType_Texture2D;
+    imageDescription.width = width;
+    imageDescription.height = height;
+    imageDescription.depthOrArraySize = 1;
+    imageDescription.format = ResourceFormat_R8G8B8A8_Unorm;
+    imageDescription.usage = static_cast<ResourceUsage>(ResourceUsage_UnorderedAccess | ResourceUsage_ShaderResource);
+    Resource* image = device->createResource(imageDescription);
+    ASSERT_NE(image, nullptr);
+    ResourceViewDescription imageView = {};
+    imageView.type = ResourceViewType_UnorderedAccess;
+    imageView.dimension = ResourceViewDimension_2D;
+    imageView.format = imageDescription.format;
+    imageView.texture.mipLevelCount = 1;
+    imageView.texture.arrayLayerCount = 1;
+    const ResourceView storageView = image->asView(imageView);
+    imageView.type = ResourceViewType_ShaderResource;
+    const ResourceView sampledView = image->asView(imageView);
+    ASSERT_NE(storageView, 0u);
+    ASSERT_NE(sampledView, 0u);
+    buffer.width = readbackBytes;
+    buffer.memoryUsage = ResourceMemoryUsage_Readback;
+    buffer.usage = ResourceUsage_UnorderedAccess;
+    Resource* metadata = device->createResource(buffer);
+    Resource* imageReadback = device->createResource(copyBufferDescription(readbackBytes, ResourceMemoryUsage_Readback));
+    ASSERT_NE(metadata, nullptr);
+    ASSERT_NE(imageReadback, nullptr);
+    ResourceViewDescription metadataViewDescription = {};
+    metadataViewDescription.type = ResourceViewType_UnorderedAccess;
+    metadataViewDescription.dimension = ResourceViewDimension_Buffer;
+    metadataViewDescription.format = ResourceFormat_R32_Uint;
+    metadataViewDescription.buffer.numElements = pixelCount;
+    const ResourceView metadataView = metadata->asView(metadataViewDescription);
+    const ResourceView sceneView = top->asView();
+    ASSERT_NE(metadataView, 0u);
+    ASSERT_NE(sceneView, 0u);
+    SamplerId sampler = device->createSampler({});
+    ASSERT_NE(sampler, 0u);
+    FrameProcess::Description frameDescription = {};
+    frameDescription.maxFramesInFlight = 2;
+    frameDescription.numCommandListJobThreads = 1;
+    frameProcess = device->createFrameProcess(frameDescription);
+    ASSERT_NE(frameProcess, nullptr);
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    CommandList* lists[] = { &list };
+
+    // Matches the Glass constant block in RefractionScene.rgen.
+    struct GlassConstants { float tint[4]; float indexOfRefraction; float specularStrength; float padding[2]; };
+    const GlassConstants glass = { { 0.85f, 0.97f, 0.92f, 1 }, 1.5f, 0.8f, {} };
+    const GlassConstants invisibleGlass = { { 1, 1, 1, 1 }, 1.0f, 0.0f, {} };
+
+    bool built = false;
+    const auto recordTrace = [&](float time, const GlassConstants& constants, bool showTorus)
+    {
+        torusTransform(time, instances[1].transform);
+        instances[1].mask = showTorus ? 0xff : 0;
+        if (!built)
+            for (U32 i = 0; i < 2; ++i)
+                ASSERT_EQ(list.buildBottomLevelAccelerationStructure(bottom[i], &geometries[i], 1), RecluseResult_Ok);
+        ASSERT_EQ(list.buildTopLevelAccelerationStructure(top, instances, 2, built), RecluseResult_Ok);
+        built = true;
+        list.transition(image, ResourceState_UnorderedAccess);
+        list.transition(metadata, ResourceState_UnorderedAccess);
+        list.bindPipeline(rayPipeline);
+        ResourceView table[] = { sceneView, storageView, metadataView,
+            list.allocateConstantBuffer(&constants, sizeof(constants)) };
+        list.bindResourceTable(table, sizeof(table));
+        list.dispatchRays(width, height, 1);
+    };
+
+    enum { Refracted, Invisible, Hidden, Moved, PassCount };
+    std::vector<uint8_t> images[PassCount], hits[PassCount];
+    for (U32 pass = 0; pass < PassCount; ++pass)
+    {
+        list.reset();
+        list.begin();
+        recordTrace(pass == Moved ? 1.6f : 0.0f, pass == Invisible ? invisibleGlass : glass, pass != Hidden);
+        list.transition(image, ResourceState_CopySource);
+        list.transition(imageReadback, ResourceState_CopyDestination);
+        list.copyResource(imageReadback, image);
+        list.end();
+        frameProcess->beginFrame({});
+        ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+        images[pass] = readBack(imageReadback, readbackBytes);
+        hits[pass] = readBack(metadata, readbackBytes);
+        ASSERT_EQ(images[pass].size(), readbackBytes);
+        ASSERT_EQ(hits[pass].size(), readbackBytes);
+    }
+
+    U32 torusPixels = 0, bentPixels = 0, planeThroughTorus = 0, enteredAndLeft = 0;
+    U32 unchangedByInvisibleGlass = 0, movedPixels = 0;
+    for (U32 pixel = 0; pixel < pixelCount; ++pixel)
+    {
+        U32 refracted = 0, moved = 0;
+        std::memcpy(&refracted, &hits[Refracted][pixel * sizeof(U32)], sizeof(U32));
+        std::memcpy(&moved, &hits[Moved][pixel * sizeof(U32)], sizeof(U32));
+        if (colorDifference(images[Invisible], images[Hidden], pixel) <= 2)
+            ++unchangedByInvisibleGlass;
+        if (((refracted & 0xff) == 2) != ((moved & 0xff) == 2))
+            ++movedPixels;
+        if ((refracted & 0xff) != 2)
+            continue;
+        ++torusPixels;
+        if (((refracted >> 8) & 0xff) == 1)
+            ++planeThroughTorus;
+        if ((refracted >> 16) >= 2)
+            ++enteredAndLeft;
+        if (colorDifference(images[Refracted], images[Hidden], pixel) > 30)
+            ++bentPixels;
+    }
+    EXPECT_GT(torusPixels, pixelCount / 20) << "The torus should cover part of the image.";
+    EXPECT_GT(unchangedByInvisibleGlass, pixelCount / 1000 * 998)
+        << "Glass with an index of refraction of one must be invisible.";
+    EXPECT_GT(bentPixels, torusPixels * 3 / 10) << "Refraction should distort what is behind the torus.";
+    EXPECT_GT(planeThroughTorus, torusPixels / 4) << "The plane should be visible through the torus.";
+    EXPECT_GT(enteredAndLeft, torusPixels * 8 / 10) << "Rays should pass into and out of the glass.";
+    EXPECT_GT(movedPixels, pixelCount / 50) << "The torus should move.";
+
+    const auto start = std::chrono::steady_clock::now();
+    U32 frames = 0;
+    while (std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count() < 3.0f && !window->shouldClose())
+    {
+        pollEvents();
+        if (window->isMinimized()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
+        FrameProcess::FrameDescription frame = {};
+        frame.swapchain = swapchain.get();
+        frameProcess->beginFrame(frame);
+        Resource* backbuffer = swapchain->currentBackbuffer();
+        imageView.type = ResourceViewType_RenderTarget;
+        imageView.format = actual.format;
+        ResourceView target = backbuffer->asView(imageView);
+        ASSERT_NE(target, 0u);
+        list.reset();
+        list.begin();
+        recordTrace(std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count(), glass, true);
+        list.transition(image, ResourceState_ShaderResource);
+        list.transition(backbuffer, ResourceState_RenderTarget);
+        list.bindRenderTargets(&target, 1);
+        list.setViewport({ 0, 0, float(width), float(height), 0, 1 });
+        list.setScissor({ 0, 0, float(width), float(height) });
+        list.bindPipeline(presentPipeline);
+        list.bindResourceTable(const_cast<ResourceView*>(&sampledView), sizeof(sampledView));
+        list.bindSamplerTable(&sampler, sizeof(sampler));
+        list.drawInstanced(3, 1, 0, 0);
+        list.transition(backbuffer, ResourceState_Present);
+        list.end();
+        ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+        ++frames;
+    }
+    EXPECT_GT(frames, 1u);
+    EXPECT_EQ(device->freeAccelerationStructure(top), RecluseResult_Ok);
+    for (AccelerationStructure* structure : bottom) EXPECT_EQ(device->freeAccelerationStructure(structure), RecluseResult_Ok);
+    for (Resource* resource : { vertexBuffer, indexBuffer, image, metadata, imageReadback })
+        EXPECT_EQ(device->freeResource(resource), RecluseResult_Ok);
+    EXPECT_EQ(device->freeSampler(sampler), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(rayPipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(presentPipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(rayLayout), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(presentLayout), RecluseResult_Ok);
+}
+
+TEST_F(VulkanPipelineTest, EnvironmentMappedAnimatedTorus)
+{
+    if (!initializeDevice(false, false, true))
+        GTEST_SKIP() << "Vulkan device or validation layer is unavailable.";
+    auto windowDeleter = [](Window* window) { if (window) Window::destroy(window); };
+    std::unique_ptr<Window, decltype(windowDeleter)> window(
+        Window::create("Cube map environment mapping", 0, 0, 800, 600), windowDeleter);
+    if (!window) GTEST_SKIP() << "Window system is unavailable.";
+    window->setToCenter();
+    window->show();
+    Swapchain::Description swapchainDescription = {};
+    swapchainDescription.renderWidth = window->getWidth();
+    swapchainDescription.renderHeight = window->getHeight();
+    swapchainDescription.format = ResourceFormat_R8G8B8A8_Unorm;
+    swapchainDescription.numFrames = 2;
+    swapchainDescription.presentMode = Swapchain::PresentMode_VSync;
+    swapchainDescription.windowHandle = window->getNativeHandle();
+    auto swapchainDeleter = [this](Swapchain* value) { if (value) device->freeSwapchain(value); };
+    std::unique_ptr<Swapchain, decltype(swapchainDeleter)> swapchain(device->createSwapchain(swapchainDescription), swapchainDeleter);
+    ASSERT_NE(swapchain, nullptr);
+    ASSERT_TRUE(swapchain->isValid());
+    const auto actual = swapchain->getDescription();
+    ASSERT_EQ(actual.format, ResourceFormat_R8G8B8A8_Unorm);
+    const U32 width = actual.renderWidth, height = actual.renderHeight;
+    const U32 pixelCount = width * height, readbackBytes = pixelCount * sizeof(U32);
+
+    std::vector<PhongVertex> vertices;
+    std::vector<U16> indices;
+    Mesh meshes[2];
+    appendPlaneAndTorus(vertices, indices, meshes);
+    Resource::Description buffer = {};
+    buffer.type = ResourceType_Buffer;
+    buffer.memoryUsage = ResourceMemoryUsage_Dynamic;
+    buffer.usage = ResourceUsage_VertexBuffer;
+    buffer.width = static_cast<U32>(vertices.size() * sizeof(PhongVertex));
+    Resource* vertexBuffer = device->createResource(buffer, vertices.data(), buffer.width);
+    ASSERT_NE(vertexBuffer, nullptr);
+    buffer.usage = ResourceUsage_IndexBuffer;
+    buffer.width = static_cast<U32>(indices.size() * sizeof(U16));
+    Resource* indexBuffer = device->createResource(buffer, indices.data(), buffer.width);
+    ASSERT_NE(indexBuffer, nullptr);
+
+    // The cube map faces are the six layers of a square texture.
+    std::vector<uint8_t> faces;
+    faces.reserve(size_t(kEnvironmentFaceSize) * kEnvironmentFaceSize * 4 * 6);
+    for (U32 face = 0; face < 6; ++face)
+        for (U32 y = 0; y < kEnvironmentFaceSize; ++y)
+            for (U32 x = 0; x < kEnvironmentFaceSize; ++x)
+            {
+                const auto color = environmentColor(face,
+                    (x + 0.5f) / kEnvironmentFaceSize, (y + 0.5f) / kEnvironmentFaceSize);
+                faces.insert(faces.end(), { color[0], color[1], color[2], uint8_t(255) });
+            }
+    buffer.usage = static_cast<ResourceUsage>(0);
+    buffer.width = static_cast<U32>(faces.size());
+    Resource* staging = device->createResource(buffer, faces.data(), buffer.width);
+    ASSERT_NE(staging, nullptr);
+    Resource::Description cubeDescription = {};
+    cubeDescription.type = ResourceType_Texture2D;
+    cubeDescription.width = cubeDescription.height = kEnvironmentFaceSize;
+    cubeDescription.depthOrArraySize = 6;
+    cubeDescription.format = ResourceFormat_R8G8B8A8_Unorm;
+    cubeDescription.usage = ResourceUsage_ShaderResource;
+    Resource* cube = device->createResource(cubeDescription);
+    ASSERT_NE(cube, nullptr);
+    ASSERT_EQ(device->copyResource(cube, staging), RecluseResult_Ok);
+    ResourceViewDescription cubeViewDescription = {};
+    cubeViewDescription.type = ResourceViewType_ShaderResource;
+    cubeViewDescription.dimension = ResourceViewDimension_Cube;
+    cubeViewDescription.format = cubeDescription.format;
+    cubeViewDescription.texture.mipLevelCount = 1;
+    cubeViewDescription.texture.arrayLayerCount = 5;
+    EXPECT_EQ(cube->asView(cubeViewDescription), 0u) << "A cube view needs exactly six layers.";
+    cubeViewDescription.texture.arrayLayerCount = 6;
+    const ResourceView cubeView = cube->asView(cubeViewDescription);
+    ASSERT_NE(cubeView, 0u);
+    SamplerDescription samplerDescription = {};
+    samplerDescription.addressModeU = samplerDescription.addressModeV = samplerDescription.addressModeW = SamplerAddressMode_ClampToEdge;
+    samplerDescription.magFilter = samplerDescription.minFilter = Filter_Linear;
+    samplerDescription.mipMapMode = SamplerMipMapMode_Nearest;
+    samplerDescription.compareOp = CompareOp_Never;
+    const SamplerId sampler = device->createSampler(samplerDescription);
+    ASSERT_NE(sampler, 0u);
+
+    DescriptorTableLayout entries[] = {
+        { DescriptorType_ConstantBuffer, ResourceViewDimension_Buffer, 0, 0, 1 },
+        { DescriptorType_ShaderResource, ResourceViewDimension_Cube, 0, 0, 1 },
+        { DescriptorType_Sampler, ResourceViewDimension_Unknown, 0, 0, 1 }
+    };
+    DescriptorLayoutHandle layout = device->createDescriptorLayout(entries, 3);
+    ASSERT_TRUE(layout.isValid());
+    VertexAttribute attributes[2] = {};
+    attributes[0].location = 0;
+    attributes[0].format = ResourceFormat_R32G32B32_Float;
+    attributes[1].location = 1;
+    attributes[1].offsetBytes = offsetof(PhongVertex, normal);
+    attributes[1].format = ResourceFormat_R32G32B32_Float;
+    VertexInputLayout inputLayout = {};
+    inputLayout.numVertexBindings = 1;
+    inputLayout.vertexBindings[0] = { 0, sizeof(PhongVertex), InputRate_PerVertex, attributes, 2 };
+    RasterState raster = {};
+    raster.cullMode = CullMode_None;
+    raster.frontFace = FrontFace_Clockwise;
+    raster.polygonMode = PolygonMode_Fill;
+    raster.lineWidth = 1.0f;
+    DepthStencil depthStencil = {};
+    depthStencil.depthTestEnable = true;
+    depthStencil.depthWriteEnable = true;
+    depthStencil.depthCompareOp = CompareOp_Less;
+    depthStencil.maxDepthBounds = 1.0f;
+    PipelineDescription graphics(PipelineType_Graphics);
+    graphics.layoutHandle = layout;
+    graphics.info.graphics.vs = makeShaderDescription(environmentMapVertexShader, sizeof(environmentMapVertexShader));
+    graphics.info.graphics.ps = makeShaderDescription(environmentMapFragmentShader, sizeof(environmentMapFragmentShader));
+    graphics.info.graphics.numColorAttachments = 1;
+    graphics.info.graphics.colorAttachmentFormats[0] = actual.format;
+    graphics.info.graphics.vertexInputLayout = &inputLayout;
+    graphics.info.graphics.rasterState = &raster;
+    graphics.info.graphics.depthStencilState = &depthStencil;
+    graphics.info.graphics.depthStencilFormat = ResourceFormat_D32_Float;
+    graphics.info.graphics.topology = Topology_TriangleList;
+    Pipeline meshPipeline = device->createPipeline(graphics);
+    ASSERT_TRUE(meshPipeline.isValid());
+    DepthStencil noDepth = depthStencil;
+    noDepth.depthTestEnable = false;
+    noDepth.depthWriteEnable = false;
+    graphics.info.graphics.vs = makeShaderDescription(descriptorDrawVertexShader, sizeof(descriptorDrawVertexShader));
+    graphics.info.graphics.ps = makeShaderDescription(environmentSkyFragmentShader, sizeof(environmentSkyFragmentShader));
+    graphics.info.graphics.vertexInputLayout = nullptr;
+    graphics.info.graphics.depthStencilState = &noDepth;
+    Pipeline skyPipeline = device->createPipeline(graphics);
+    ASSERT_TRUE(skyPipeline.isValid());
+
+    Resource::Description targetDescription = cubeDescription;
+    targetDescription.width = width;
+    targetDescription.height = height;
+    targetDescription.depthOrArraySize = 1;
+    targetDescription.usage = ResourceUsage_RenderTarget;
+    Resource* target = device->createResource(targetDescription);
+    ASSERT_NE(target, nullptr);
+    ResourceViewDescription targetViewDescription = cubeViewDescription;
+    targetViewDescription.type = ResourceViewType_RenderTarget;
+    targetViewDescription.dimension = ResourceViewDimension_2D;
+    targetViewDescription.texture.arrayLayerCount = 1;
+    const ResourceView targetView = target->asView(targetViewDescription);
+    ASSERT_NE(targetView, 0u);
+    Resource::Description depthDescription = targetDescription;
+    depthDescription.format = ResourceFormat_D32_Float;
+    depthDescription.usage = ResourceUsage_DepthStencil;
+    Resource* depth = device->createResource(depthDescription);
+    ASSERT_NE(depth, nullptr);
+    ResourceViewDescription depthViewDescription = targetViewDescription;
+    depthViewDescription.type = ResourceViewType_DepthStencil;
+    depthViewDescription.format = depthDescription.format;
+    const ResourceView depthView = depth->asView(depthViewDescription);
+    ASSERT_NE(depthView, 0u);
+    Resource* readback = device->createResource(copyBufferDescription(readbackBytes, ResourceMemoryUsage_Readback));
+    ASSERT_NE(readback, nullptr);
+
+    FrameProcess::Description frameDescription = {};
+    frameDescription.maxFramesInFlight = 2;
+    frameDescription.numCommandListJobThreads = 1;
+    frameProcess = device->createFrameProcess(frameDescription);
+    ASSERT_NE(frameProcess, nullptr);
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    CommandList* lists[] = { &list };
+
+    // Matches the Scene constant block in the environment shaders.
+    struct SceneConstants { float model[3][4]; float position[4], right[4], up[4], forward[4], view[4]; };
+    const Float3 camera = { 0, 4, -6.5f };
+    const Float3 forward = normalize(Float3 { 0, 0.8f, 0 } - camera);
+    const Float3 right = normalize(Float3 { forward.z, 0, -forward.x });
+    const Float3 up = { forward.y * right.z - forward.z * right.y, forward.z * right.x - forward.x * right.z,
+        forward.x * right.y - forward.y * right.x };
+    const float tanHalfFov = 0.466307658f;
+    constexpr float kFloorReflectivity = 0.25f;
+    const SceneConstants view = { { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } },
+        { camera.x, camera.y, camera.z, 1 }, { right.x, right.y, right.z, 0 }, { up.x, up.y, up.z, 0 },
+        { forward.x, forward.y, forward.z, 0 }, { float(width), float(height), tanHalfFov, kFloorReflectivity } };
+
+    const auto recordScene = [&](Resource* color, ResourceView colorView, float time)
+    {
+        const float clear[] = { 0, 0, 0, 1 };
+        const float w = float(width), h = float(height);
+        SceneConstants torus = view;
+        torusTransform(time, torus.model);
+        torus.view[3] = 1.0f;
+        list.transition(cube, ResourceState_ShaderResource);
+        list.transition(color, ResourceState_RenderTarget);
+        list.transition(depth, ResourceState_DepthStencilWrite);
+        list.bindRenderTargets(&colorView, 1, depthView);
+        list.clearRenderTarget(0, clear, { 0, 0, w, h });
+        list.clearDepthStencil(ClearFlag_Depth, 1.0f, 0, { 0, 0, w, h });
+        list.setViewport({ 0, 0, w, h, 0, 1 });
+        list.setScissor({ 0, 0, w, h });
+        ResourceView planeTable[] = { list.allocateConstantBuffer(&view, sizeof(view)), cubeView };
+        ResourceView torusTable[] = { list.allocateConstantBuffer(&torus, sizeof(torus)), cubeView };
+        list.bindPipeline(skyPipeline);
+        list.bindSamplerTable(const_cast<SamplerId*>(&sampler), sizeof(sampler));
+        list.bindResourceTable(planeTable, sizeof(planeTable));
+        list.drawInstanced(3, 1, 0, 0);
+        list.bindPipeline(meshPipeline);
+        list.bindVertexBuffer(0, vertexBuffer, 0);
+        list.bindIndexBuffer(indexBuffer, IndexType_Unsigned16, 0);
+        list.bindSamplerTable(const_cast<SamplerId*>(&sampler), sizeof(sampler));
+        list.bindResourceTable(planeTable, sizeof(planeTable));
+        list.drawIndexedInstanced(meshes[0].indexCount, 1, meshes[0].firstIndex, meshes[0].vertexOffset, 0);
+        list.bindResourceTable(torusTable, sizeof(torusTable));
+        list.drawIndexedInstanced(meshes[1].indexCount, 1, meshes[1].firstIndex, meshes[1].vertexOffset, 0);
+    };
+
+    const float times[2] = { 0.0f, 1.6f };
+    std::vector<uint8_t> images[2];
+    for (U32 pass = 0; pass < 2; ++pass)
+    {
+        list.reset();
+        list.begin();
+        recordScene(target, targetView, times[pass]);
+        list.transition(target, ResourceState_CopySource);
+        list.transition(readback, ResourceState_CopyDestination);
+        list.copyResource(readback, target);
+        list.end();
+        frameProcess->beginFrame({});
+        ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+        images[pass] = readBack(readback, readbackBytes);
+        ASSERT_EQ(images[pass].size(), readbackBytes);
+
+        // Compare sampled pixels with rays cast on the CPU.
+        float model[3][4];
+        torusTransform(times[pass], model);
+        const auto toObject = [&](Float3 v) {
+            return Float3 { model[0][0] * v.x + model[1][0] * v.y + model[2][0] * v.z,
+                model[0][1] * v.x + model[1][1] * v.y + model[2][1] * v.z,
+                model[0][2] * v.x + model[1][2] * v.y + model[2][2] * v.z };
+        };
+        const auto toWorld = [&](Float3 v) {
+            return Float3 { model[0][0] * v.x + model[0][1] * v.y + model[0][2] * v.z,
+                model[1][0] * v.x + model[1][1] * v.y + model[1][2] * v.z,
+                model[2][0] * v.x + model[2][1] * v.y + model[2][2] * v.z };
+        };
+        const Float3 objectCamera = toObject(camera - Float3 { model[0][3], model[1][3], model[2][3] });
+        enum { Sky, Floor, Torus, SurfaceCount };
+        struct Reference { U32 surface; U32 face; std::array<uint8_t, 3> color; };
+        // Casts the ray through an image position. Returns false at the torus silhouette.
+        const auto trace = [&](float px, float py, Reference& result)
+        {
+            const float sx = px / width * 2 - 1, sy = py / height * 2 - 1;
+            const Float3 direction = normalize(forward + right * (sx * tanHalfFov * width / height)
+                - up * (sy * tanHalfFov));
+            result = { Sky, 0, sampleEnvironment(direction) };
+            Float3 normal = {};
+            if (intersectTorus(objectCamera, toObject(direction), normal))
+            {
+                normal = toWorld(normal);
+                // Tessellation matters where the ray grazes the torus.
+                if (std::fabs(dot(direction, normal)) < 0.3f)
+                    return false;
+                result.surface = Torus;
+                result.color = sampleEnvironment(direction - normal * (2 * dot(direction, normal)), &result.face);
+                return true;
+            }
+            if (direction.y >= 0)
+                return true;
+            const Float3 hit = camera - direction * (camera.y / direction.y);
+            if (std::fabs(hit.x) >= kPlaneHalfSize || std::fabs(hit.z) >= kPlaneHalfSize)
+                return true;
+            result.surface = Floor;
+            const auto reflection = sampleEnvironment({ direction.x, -direction.y, direction.z });
+            const int cell = static_cast<int>(std::floor(hit.x)) + static_cast<int>(std::floor(hit.z));
+            const float albedo = (cell & 1) == 0 ? 0.80f : 0.15f;
+            for (U32 channel = 0; channel < 3; ++channel)
+                result.color[channel] = static_cast<uint8_t>(std::lround(255 * albedo * (1 - kFloorReflectivity)
+                    + reflection[channel] * kFloorReflectivity));
+            return true;
+        };
+        const auto similar = [](const uint8_t* a, const std::array<uint8_t, 3>& b)
+        {
+            for (U32 channel = 0; channel < 3; ++channel)
+                if (std::abs(int(a[channel]) - int(b[channel])) > 12)
+                    return false;
+            return true;
+        };
+        U32 samples[SurfaceCount] = {}, matches[SurfaceCount] = {}, faceSamples[6] = {};
+        for (U32 y = 1; y < height; y += 3)
+            for (U32 x = 1; x < width; x += 3)
+            {
+                Reference expected = {};
+                if (!trace(x + 0.5f, y + 0.5f, expected))
+                    continue;
+                // Only compare away from color edges, which linear filtering blends over a few pixels.
+                // The curved mirror minifies the cube map, so its edges are sharp and closely spaced.
+                bool edge = false;
+                const float margin = expected.surface == Torus ? 1.5f : 4.0f;
+                const float offsets[4][2] = { { -margin, 0 }, { margin, 0 }, { 0, -margin }, { 0, margin } };
+                for (const auto& offset : offsets)
+                {
+                    Reference neighbor = {};
+                    edge = edge || !trace(x + 0.5f + offset[0], y + 0.5f + offset[1], neighbor) ||
+                        neighbor.surface != expected.surface || !similar(neighbor.color.data(), expected.color);
+                }
+                if (edge)
+                    continue;
+                if (expected.surface == Torus)
+                    ++faceSamples[expected.face];
+                ++samples[expected.surface];
+                matches[expected.surface] += similar(&images[pass][(y * width + x) * 4], expected.color);
+            }
+        const char* names[SurfaceCount] = { "sky", "floor", "torus" };
+        for (U32 surface = 0; surface < SurfaceCount; ++surface)
+        {
+            EXPECT_GT(samples[surface], 500u) << names[surface] << " is not visible at time " << times[pass];
+            EXPECT_GT(matches[surface], samples[surface] * 95 / 100)
+                << names[surface] << " does not match the cube map at time " << times[pass];
+        }
+        EXPECT_GE(std::count_if(std::begin(faceSamples), std::end(faceSamples), [](U32 count) { return count > 50; }), 3)
+            << "The torus should reflect several cube faces.";
+    }
+    U32 changedPixels = 0;
+    for (U32 pixel = 0; pixel < pixelCount; ++pixel)
+        if (colorDifference(images[0], images[1], pixel) > 30)
+            ++changedPixels;
+    EXPECT_GT(changedPixels, pixelCount / 50) << "The torus should move.";
+
+    const auto start = std::chrono::steady_clock::now();
+    U32 frames = 0;
+    while (std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count() < 3.0f && !window->shouldClose())
+    {
+        pollEvents();
+        if (window->isMinimized()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
+        FrameProcess::FrameDescription frame = {};
+        frame.swapchain = swapchain.get();
+        frameProcess->beginFrame(frame);
+        Resource* backbuffer = swapchain->currentBackbuffer();
+        const ResourceView backbufferView = backbuffer->asView(targetViewDescription);
+        ASSERT_NE(backbufferView, 0u);
+        list.reset();
+        list.begin();
+        recordScene(backbuffer, backbufferView,
+            std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count());
+        list.transition(backbuffer, ResourceState_Present);
+        list.end();
+        ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+        ++frames;
+    }
+    EXPECT_GT(frames, 1u);
+
+    for (Resource* resource : { vertexBuffer, indexBuffer, staging, cube, target, depth, readback })
+        EXPECT_EQ(device->freeResource(resource), RecluseResult_Ok);
+    EXPECT_EQ(device->freeSampler(sampler), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(meshPipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(skyPipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(layout), RecluseResult_Ok);
 }
 
 TEST_F(VulkanPipelineTest, RotatingRayTracedBox)

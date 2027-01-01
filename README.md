@@ -58,6 +58,11 @@ data requires host-visible memory. Textures currently have one mip level and
 are initialized and read back by copying through buffers. Cubic filtering,
 anisotropic sampling, and several image dimensions are not yet supported.
 
+A cubemap is a square 2D texture with at least six array layers, ordered +X, -X,
++Y, -Y, +Z, -Z. Copying a buffer to it fills the layers from tightly packed data.
+Create a `ResourceViewDimension_Cube` shader resource view with an
+`arrayLayerCount` of six to sample it. Cube array views are not yet supported.
+
 ## Vulkan memory
 
 Buffers and images are suballocated from shared `VkDeviceMemory` blocks, which
@@ -278,6 +283,27 @@ Regenerate its shader array from the test shader directory:
 
 ```powershell
 glslc "--target-env=vulkan1.2" -mfmt=c Mandelbrot.comp -o MandelbrotComp.inc
+```
+
+`VulkanPipelineTest.RayTracedAnimatedTorusRefraction` traces a spinning glass
+torus above a checkered plane, following refraction, total internal reflection,
+and Fresnel reflection from the ray-generation shader. It checks that glass with
+an index of refraction of one is invisible, and that real glass distorts the
+plane seen through it. It requires ray-tracing support.
+
+`VulkanPipelineTest.EnvironmentMappedAnimatedTorus` draws the same scene with
+the graphics pipeline: a cubemap skybox, a mirrored torus, and a partially
+reflective plane. The procedural cubemap gives each face its own color, and
+sampled pixels are compared with a CPU reference. Both tests display three
+seconds of animation and require a window system and Vulkan validation.
+Regenerate their shader arrays from the test shader directory:
+
+```powershell
+glslc --target-env=vulkan1.1 "--target-spv=spv1.4" -mfmt=c RefractionScene.rgen -o RefractionSceneRgen.inc
+glslc --target-env=vulkan1.1 "--target-spv=spv1.4" -mfmt=c RefractionScene.rchit -o RefractionSceneRchit.inc
+glslc "--target-env=vulkan1.2" -mfmt=c EnvironmentMap.vert -o EnvironmentMapVert.inc
+glslc "--target-env=vulkan1.2" -mfmt=c EnvironmentMap.frag -o EnvironmentMapFrag.inc
+glslc "--target-env=vulkan1.2" -mfmt=c EnvironmentSky.frag -o EnvironmentSkyFrag.inc
 ```
 
 ## Async compute

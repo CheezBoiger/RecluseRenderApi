@@ -478,9 +478,12 @@ Resource* VulkanDevice::createResource(const Resource::Description& description,
         if (description.usage & ResourceUsage_UnorderedAccess) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         if (description.usage & ResourceUsage_RenderTarget) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         if (description.usage & ResourceUsage_DepthStencil) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        // Square textures with at least six layers may be viewed as cubemaps.
+        const VkImageCreateFlags flags = description.width == description.height && description.depthOrArraySize >= 6
+            ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
         VkImageFormatProperties formatProperties = {};
         VkResult result = vkGetPhysicalDeviceImageFormatProperties(m_adapter->get(), format,
-            VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &formatProperties);
+            VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, flags, &formatProperties);
         if (result != VK_SUCCESS || description.width > formatProperties.maxExtent.width ||
             description.height > formatProperties.maxExtent.height ||
             description.depthOrArraySize > formatProperties.maxArrayLayers)
@@ -490,6 +493,7 @@ Resource* VulkanDevice::createResource(const Resource::Description& description,
         }
         VkImageCreateInfo imageInfo = {};
         imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imageInfo.flags = flags;
         imageInfo.imageType = VK_IMAGE_TYPE_2D;
         imageInfo.format = format;
         imageInfo.extent = { description.width, description.height, 1 };

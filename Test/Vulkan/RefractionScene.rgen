@@ -1,0 +1,112 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D outputImage;
+layout(set = 0, binding = 2, std430) buffer Results { uint metadata[]; } results;
+layout(set = 0, binding = 3) uniform Glass
+{
+	vec4 tint;
+	float indexOfRefraction;
+	float specularStrength;
+} glass;
+
+struct Payload {
+	vec3 normal;
+	float distance;
+	uint instanceId;
+};
+layout(location = 0) rayPayloadEXT Payload payload;
+
+const uint kPlane = 1u;
+const uint kTorus = 2u;
+const vec3 lightDirection = normalize(vec3(-0.4, 0.8, -0.5));
+
+vec3 sky(vec3 direction)
+{
+	return mix(vec3(0.75, 0.85, 0.95), vec3(0.15, 0.30, 0.70), clamp(direction.y * 2.0, 0.0, 1.0));
+}
+
+vec3 planeColor(vec3 position)
+{
+	ivec2 cell = ivec2(floor(position.xz));
+	vec3 albedo = ((cell.x + cell.y) & 1) == 0 ? vec3(0.90, 0.88, 0.80) : vec3(0.75, 0.20, 0.12);
+	return albedo * (0.25 + 0.75 * lightDirection.y);
+}
+
+// Unpolarized Fresnel reflectance of a dielectric. Zero when both sides have the same index.
+float fresnel(float cosIncident, float cosTransmitted, float eta)
+{
+	float s = (eta * cosIncident - cosTransmitted) / (eta * cosIncident + cosTransmitted);
+	float p = (cosIncident - eta * cosTransmitted) / (cosIncident + eta * cosTransmitted);
+	return 0.5 * (s * s + p * p);
+}
+
+void main()
+{
+	const vec3 camera = vec3(0.0, 4.0, -6.5);
+	const vec3 target = vec3(0.0, 0.8, 0.0);
+	const float tanHalfFov = 0.466307658; // 50-degree vertical field of view
+	vec2 size = vec2(gl_LaunchSizeEXT.xy);
+	vec2 screen = (vec2(gl_LaunchIDEXT.xy) + vec2(0.5)) / size * 2.0 - 1.0;
+	vec3 forward = normalize(target - camera);
+	vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), forward));
+	vec3 up = cross(forward, right);
+	vec3 direction = normalize(forward + right * screen.x * tanHalfFov * size.x / size.y
+							   - up * screen.y * tanHalfFov);
+
+	vec3 origin = camera;
+	vec3 color = vec3(0.0);
+	vec3 throughput = vec3(1.0);
+	uint firstId = 0u, lastId = 0u, surfaces = 0u;
+	bool finished = false;
+	// Every bounce is traced from here, so the pipeline needs no recursion.
+	for (uint bounce = 0u; bounce < 12u && !finished; ++bounce)
+	{
+		payload.instanceId = 0u;
+		traceRayEXT(scene, gl_RayFlagsOpaqueEXT, 0xff, 0, 0, 0,
+					origin, 0.0005, direction, 100.0, 0);
+		lastId = payload.instanceId;
+		if (bounce == 0u)
+			firstId = lastId;
+		if (lastId != kTorus)
+		{
+			vec3 position = origin + direction * payload.distance;
+			color += throughput * (lastId == kPlane ? planeColor(position) : sky(direction));
+			finished = true;
+			continue;
+		}
+
+		++surfaces;
+		vec3 position = origin + direction * payload.distance;
+		vec3 normal = normalize(payload.normal);
+		bool entering = dot(direction, normal) < 0.0;
+		if (!entering)
+			normal = -normal;
+		float eta = entering ? 1.0 / glass.indexOfRefraction : glass.indexOfRefraction;
+		vec3 refracted = refract(direction, normal, eta);
+		vec3 reflected = reflect(direction, normal);
+		if (dot(refracted, refracted) == 0.0)
+		{
+			// Total internal reflection.
+			direction = reflected;
+			origin = position + normal * 0.001;
+			continue;
+		}
+		if (entering)
+		{
+			float reflectance = fresnel(-dot(direction, normal), -dot(refracted, normal), eta);
+			float highlight = pow(max(dot(reflected, lightDirection), 0.0), 64.0);
+			color += throughput * (reflectance * sky(reflected) + vec3(glass.specularStrength * highlight));
+			throughput *= (1.0 - reflectance) * glass.tint.rgb;
+		}
+		direction = refracted;
+		origin = position - normal * 0.001;
+	}
+	if (!finished)
+		color += throughput * sky(direction);
+
+	imageStore(outputImage, ivec2(gl_LaunchIDEXT.xy), vec4(color, 1.0));
+	uint index = gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x;
+	results.metadata[index] = firstId | (lastId << 8) | (surfaces << 16);
+}

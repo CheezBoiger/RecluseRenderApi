@@ -146,9 +146,12 @@ ResourceView VulkanResource::asView(const ResourceViewDescription& description)
             description.type == ResourceViewType_UnorderedAccess ? ResourceUsage_UnorderedAccess :
             description.type == ResourceViewType_RenderTarget ? ResourceUsage_RenderTarget :
             ResourceUsage_DepthStencil;
+        const bool cube = description.dimension == ResourceViewDimension_Cube &&
+            description.type == ResourceViewType_ShaderResource &&
+            m_description.width == m_description.height && description.texture.arrayLayerCount == 6;
         if (!(m_description.usage & requiredUsage) || description.format != m_description.format ||
             (description.dimension != ResourceViewDimension_2D &&
-             description.dimension != ResourceViewDimension_2DArray) ||
+             description.dimension != ResourceViewDimension_2DArray && !cube) ||
             description.texture.baseMipLevel != 0 || description.texture.mipLevelCount != 1 ||
             !description.texture.arrayLayerCount ||
             description.texture.baseArrayLayer >= m_description.depthOrArraySize ||
