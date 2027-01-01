@@ -3,8 +3,11 @@
 #include <Recluse/RenderApi/Pipeline.hpp>
 #include <Recluse/Threading/Threading.hpp>
 #include <Recluse/RenderApi/Resource.hpp>
+#include <Recluse/Messaging.hpp>
 
 #include "Shared/CommandOps.hpp"
+
+#include <cstring>
 
 namespace Recluse {
 namespace RenderApi {
@@ -101,12 +104,25 @@ void CommandList::dispatchMesh(U32 x, U32 y, U32 z)
 
 void CommandList::bindResourceTable(void* resourceTablePtr, uint sizeBytes, Instance instance)
 {
+    void* snapshot = nullptr;
+    if (!resourceTablePtr || !sizeBytes)
+    {
+        R_ERROR("RenderApi", "Cannot bind an empty resource table.");
+    }
+    else
+    {
+        snapshot = m_resourceAllocator.allocate(sizeBytes, alignof(ResourceView));
+        if (!snapshot)
+            R_ERROR("RenderApi", "Failed to allocate resource table snapshot.");
+        else
+            std::memcpy(snapshot, resourceTablePtr, sizeBytes);
+    }
     CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<BindResourceTableCommand>(), 1u);
     header->opcode = CommandOpcode_BindResourceTable;
     header->size = sizeof(BindResourceTableCommand);
 
     BindResourceTableCommand* command = CommandHeader::dataOffset<BindResourceTableCommand>(header);
-    command->resourceTablePtr = reinterpret_cast<UPtr>(resourceTablePtr);
+    command->resourceTablePtr = reinterpret_cast<UPtr>(snapshot);
     command->sizeBytes = sizeBytes;
     command->instance = instance;
 
@@ -115,16 +131,47 @@ void CommandList::bindResourceTable(void* resourceTablePtr, uint sizeBytes, Inst
 
 void CommandList::bindSamplerTable(void*samplerTablePtr, uint sizeBytes, Instance instance)
 {
+    void* snapshot = nullptr;
+    if (!samplerTablePtr || !sizeBytes)
+    {
+        R_ERROR("RenderApi", "Cannot bind an empty sampler table.");
+    }
+    else
+    {
+        snapshot = m_resourceAllocator.allocate(sizeBytes, alignof(SamplerId));
+        if (!snapshot)
+            R_ERROR("RenderApi", "Failed to allocate sampler table snapshot.");
+        else
+            std::memcpy(snapshot, samplerTablePtr, sizeBytes);
+    }
     CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<BindSamplerTableCommand>(), 1u);
     header->opcode = CommandOpcode_BindSamplerTable;
     header->size = sizeof(BindSamplerTableCommand);
 
     BindSamplerTableCommand* command = CommandHeader::dataOffset<BindSamplerTableCommand>(header);
-    command->samplerTablePtr = reinterpret_cast<UPtr>(samplerTablePtr);
+    command->samplerTablePtr = reinterpret_cast<UPtr>(snapshot);
     command->sizeBytes = sizeBytes;
     command->instance = instance;
 
     m_primaryChunk.sizeBytes += CommandHeader::dataSize<BindSamplerTableCommand>();
+}
+
+void CommandList::bindResourceTable(PersistentResourceTable table)
+{
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<BindPersistentTableCommand>(), 1u);
+    header->opcode = CommandOpcode_BindPersistentResourceTable;
+    header->size = sizeof(BindPersistentTableCommand);
+    CommandHeader::dataOffset<BindPersistentTableCommand>(header)->handle = table.value;
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<BindPersistentTableCommand>();
+}
+
+void CommandList::bindSamplerTable(PersistentSamplerTable table)
+{
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<BindPersistentTableCommand>(), 1u);
+    header->opcode = CommandOpcode_BindPersistentSamplerTable;
+    header->size = sizeof(BindPersistentTableCommand);
+    CommandHeader::dataOffset<BindPersistentTableCommand>(header)->handle = table.value;
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<BindPersistentTableCommand>();
 }
 
 void CommandList::bindPipeline(Pipeline* pipeline)
@@ -137,6 +184,54 @@ void CommandList::bindPipeline(Pipeline* pipeline)
     command->pipeline = pipeline->getId();
 
     m_primaryChunk.sizeBytes += CommandHeader::dataSize<BindPipelineCommand>();
+}
+
+void CommandList::bindVertexBuffer(U32 binding, Resource* buffer, U64 offsetBytes)
+{
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<BindVertexBufferCommand>(), 1u);
+    header->opcode = CommandOpcode_BindVertexBuffer;
+    header->size = sizeof(BindVertexBufferCommand);
+    auto* command = CommandHeader::dataOffset<BindVertexBufferCommand>(header);
+    command->buffer = buffer;
+    command->offsetBytes = offsetBytes;
+    command->binding = binding;
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<BindVertexBufferCommand>();
+}
+
+void CommandList::bindIndexBuffer(Resource* buffer, IndexType type, U64 offsetBytes)
+{
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<BindIndexBufferCommand>(), 1u);
+    header->opcode = CommandOpcode_BindIndexBuffer;
+    header->size = sizeof(BindIndexBufferCommand);
+    auto* command = CommandHeader::dataOffset<BindIndexBufferCommand>(header);
+    command->buffer = buffer;
+    command->offsetBytes = offsetBytes;
+    command->type = type;
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<BindIndexBufferCommand>();
+}
+
+void CommandList::setViewport(const Viewport& viewport)
+{
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<SetViewportCommand>(), 1u);
+    header->opcode = CommandOpcode_SetViewport;
+    header->size = sizeof(SetViewportCommand);
+
+    SetViewportCommand* command = CommandHeader::dataOffset<SetViewportCommand>(header);
+    command->viewport = viewport;
+
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<SetViewportCommand>();
+}
+
+void CommandList::setScissor(const Rect& scissor)
+{
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<SetScissorCommand>(), 1u);
+    header->opcode = CommandOpcode_SetScissor;
+    header->size = sizeof(SetScissorCommand);
+
+    SetScissorCommand* command = CommandHeader::dataOffset<SetScissorCommand>(header);
+    command->scissor = scissor;
+
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<SetScissorCommand>();
 }
 
 void CommandList::bindRenderTargets(ResourceView* renderTargets, uint numRenderTargets, ResourceView depthStencil)

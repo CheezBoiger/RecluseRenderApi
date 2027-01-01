@@ -13,6 +13,7 @@
 #include <RecluseRenderApi_exports.hpp>
 #include <unordered_map>
 #include <map>
+#include <array>
 
 namespace Recluse {
 namespace RenderApi {
@@ -28,8 +29,6 @@ class VulkanResource : public Resource
 {
 public:
     typedef void* ResourceHandle;
-
-    static const uint kNumFirstReservedIdentifers = 16;
 
     static uint makeResourceId();
 
@@ -85,6 +84,8 @@ public:
     Bool                                    isBuffer() const { return (m_type == Buffer); }
     Bool                                    isImage() const { return (m_type == Image); }
     Bool                                    isValid() const { return (m_handle != nullptr); }
+    VkDevice                                getDevice() const { return m_device; }
+    const Descriptor*                       findView(ResourceView view) const;
     const Allocation&                       getMemory() const { return m_memoryAllocation; }
     U32                                     getWidth() const { return m_description.width; }
     U32                                     getHeight() const { return m_description.height; }
@@ -103,14 +104,24 @@ public:
     static VkMemoryRequirements2            queryDeviceImageMemoryRequirements(VkDevice device, const VkImageCreateInfo& imageCi);
     
     void                                    setInitialResourceState(ResourceState state) { m_initialResourceState = state; }
+    void                                    adoptMemory(VkDeviceMemory memory, bool hostVisible) {
+        m_ownedMemory = memory;
+        m_hostVisible = hostVisible;
+    }
 private:
+    void                                                    releaseOwned();
     Type                                                    m_type;
     ResourceHandle                                          m_handle;
     ResourceState                                           m_initialResourceState;
     Allocation                                              m_memoryAllocation;
     Resource::Description                                   m_description;
     VkDevice                                                m_device;
-    std::map<ViewId, Descriptor>                            m_views;
+    std::map<std::array<U32, 7>, Descriptor>                m_views;
+    std::map<std::pair<uint, uint>, Descriptor>             m_constantBufferViews;
+    VkDeviceMemory                                          m_ownedMemory = VK_NULL_HANDLE;
+    bool                                                    m_hostVisible = false;
+    void*                                                   m_mappedBase = nullptr;
+    void*                                                   m_mappedPointer = nullptr;
     
 };
 } // Vulkan

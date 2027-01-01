@@ -8,6 +8,17 @@ namespace Recluse {
 namespace RenderApi {
 namespace Vulkan {
 
+const Descriptor* VulkanSwapchain::findResourceView(ResourceView view) const
+{
+    for (const VulkanResource& resource : m_imageResources)
+    {
+        const Descriptor* descriptor = resource.findView(view);
+        if (descriptor)
+            return descriptor;
+    }
+    return nullptr;
+}
+
 VulkanSwapchain::VulkanSwapchain(VulkanDevice* device, VkSurfaceKHR surface, const Swapchain::Description& description)
     : m_swapchain(VK_NULL_HANDLE)
     , m_description(description)
@@ -149,7 +160,9 @@ void VulkanSwapchain::initialize()
     swapchainCi.clipped                     = VK_TRUE;
     swapchainCi.imageExtent.width           = Math::clamp(m_description.renderWidth, surfaceCapabilities.minImageExtent.width, surfaceCapabilities.maxImageExtent.width);
     swapchainCi.imageExtent.height          = Math::clamp(m_description.renderHeight, surfaceCapabilities.minImageExtent.height, surfaceCapabilities.maxImageExtent.height);
-    swapchainCi.minImageCount               = Math::clamp(m_description.numFrames, surfaceCapabilities.minImageCount, surfaceCapabilities.maxImageCount);
+    swapchainCi.minImageCount               = Math::maximum(m_description.numFrames, surfaceCapabilities.minImageCount);
+    if (surfaceCapabilities.maxImageCount != 0)
+        swapchainCi.minImageCount = Math::minimum(swapchainCi.minImageCount, surfaceCapabilities.maxImageCount);
     swapchainCi.pQueueFamilyIndices         = nullptr;
     swapchainCi.queueFamilyIndexCount       = 0;
  
@@ -211,43 +224,24 @@ Swapchain::Description VulkanSwapchain::getDescription()
     return m_description;
 }
 
-uint VulkanSwapchain::aquireNextFrameIndex(VkSemaphore waitSemaphore)
+VkResult VulkanSwapchain::acquireNextFrameIndex(VkSemaphore waitSemaphore)
 {
     VkResult result = vkAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX, waitSemaphore, nullptr, &m_currentImageIndex);
 
-    switch (result)
+    if (result == VK_ERROR_OUT_OF_DATE_KHR)
     {
-        case VK_ERROR_OUT_OF_DATE_KHR:
-            rebuild(m_description);
-            vkAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX, waitSemaphore, nullptr, &m_currentImageIndex);
-            break;
-        case VK_SUBOPTIMAL_KHR: 
-        default:
-            break;
-    }    
-
-    return m_currentImageIndex;
+        if (rebuild(m_description) != RecluseResult_Ok)
+            return result;
+        result = vkAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX, waitSemaphore, nullptr, &m_currentImageIndex);
+    }
+    return result;
 }
 
 void VulkanSwapchain::initializeSwapchainResources()
 {
     if (!m_device) return;
 
-    m_signalSemaphores.resize(m_description.numFrames);
-
     VkResult result                         = VK_SUCCESS;
-
-    for (uint i = 0; i < m_signalSemaphores.size(); ++i)
-    {
-        {
-            VkSemaphoreCreateInfo semaphoreCi = { };
-            semaphoreCi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-            semaphoreCi.flags = 0;
-
-            result = vkCreateSemaphore(m_device, &semaphoreCi, nullptr, &m_signalSemaphores[i]);
-            R_ASSERT(result == VK_SUCCESS);
-        }
-    }
 
     std::vector<VkImage> images;
 
@@ -256,24 +250,42 @@ void VulkanSwapchain::initializeSwapchainResources()
         result = vkGetSwapchainImagesKHR(m_device, m_swapchain, &swapchainImageCount, nullptr);
         R_ASSERT(result == VK_SUCCESS);
  
-       images.resize(swapchainImageCount);
-        m_imageResources.reserve(m_description.numFrames);
+        images.resize(swapchainImageCount);
+        m_imageResources.reserve(swapchainImageCount);
 
         vkGetSwapchainImagesKHR(m_device, m_swapchain, &swapchainImageCount, images.data());
+        R_ASSERT(result == VK_SUCCESS);
+    }
+
+    m_description.numFrames = static_cast<uint>(images.size());
+    m_signalSemaphores.resize(images.size());
+    for (VkSemaphore& semaphore : m_signalSemaphores)
+    {
+        VkSemaphoreCreateInfo semaphoreCi = { };
+        semaphoreCi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        result = vkCreateSemaphore(m_device, &semaphoreCi, nullptr, &semaphore);
         R_ASSERT(result == VK_SUCCESS);
     }
 
     for (uint i = 0; i < images.size(); ++i)
     {
         // Make the handlers.
-        m_imageResources.emplace_back(m_device, images[i], ResourceId{ i });
+        const uint resourceId = VulkanResource::makeResourceId();
+        if (resourceId == ResourceId::kBadId)
+        {
+            release();
+            return;
+        }
+        m_imageResources.emplace_back(m_device, images[i], ResourceId{ resourceId });
         // The resource database isn't aware of the new resource state transition. so we will need to figure out 
         // a way to reset it/.
         Resource::Description desc = { };
         desc.width = m_description.renderWidth;
         desc.height = m_description.renderHeight;
+        desc.depthOrArraySize = 1;
         desc.format = m_description.format;
         desc.type = ResourceType_Texture2D;
+        desc.usage = static_cast<ResourceUsage>(m_description.usage);
         m_imageResources[i].setDescription(desc);
     }
 }
@@ -289,12 +301,7 @@ void VulkanSwapchain::destroySwapchainResources()
     }
 
     m_imageResources.clear();
-}
-
-VulkanResource& VulkanSwapchain::getNativeResource(ResourceId id)
-{
-    R_ASSERT(id.value != ResourceId::kBadId);
-    return m_imageResources[id.value];
+    m_signalSemaphores.clear();
 }
 
 Resource* VulkanSwapchain::backBuffer(uint idx)

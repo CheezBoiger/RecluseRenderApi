@@ -4,10 +4,13 @@
 
 #include "VulkanFrameProcess.hpp"
 #include "VulkanSwapchain.hpp"
+#include "VulkanAdapter.hpp"
 
 #include <Shared/CommandOps.hpp>
 
 #include <array>
+#include <algorithm>
+#include <cstring>
 
 namespace Recluse {
 namespace RenderApi {
@@ -23,8 +26,20 @@ VkResult VulkanCommandListEncoder::encode(const CommandStreamChunk& chunk, State
         table[CommandOpcode_BarrierTransition] = &VulkanCommandListEncoder::encodeBarrierTransition;
         table[CommandOpcode_ExecuteBundles] = &VulkanCommandListEncoder::encodeExecuteBundles;
         table[CommandOpcode_ClearRenderTarget] = &VulkanCommandListEncoder::encodeClearRenderTarget;
+        table[CommandOpcode_ClearDepthStencil] = &VulkanCommandListEncoder::encodeClearDepthStencil;
         table[CommandOpcode_BindRenderTargets] = &VulkanCommandListEncoder::encodeBindRenderTargets;
         table[CommandOpcode_BindPipeline] = &VulkanCommandListEncoder::encodeBindPipeline;
+        table[CommandOpcode_BindResourceTable] = &VulkanCommandListEncoder::encodeBindResourceTable;
+        table[CommandOpcode_BindSamplerTable] = &VulkanCommandListEncoder::encodeBindSamplerTable;
+        table[CommandOpcode_BindPersistentResourceTable] = &VulkanCommandListEncoder::encodeBindPersistentResourceTable;
+        table[CommandOpcode_BindPersistentSamplerTable] = &VulkanCommandListEncoder::encodeBindPersistentSamplerTable;
+        table[CommandOpcode_Dispatch] = &VulkanCommandListEncoder::encodeDispatch;
+        table[CommandOpcode_DrawInstanced] = &VulkanCommandListEncoder::encodeDraw;
+        table[CommandOpcode_DrawIndexedInstanced] = &VulkanCommandListEncoder::encodeDrawIndexed;
+        table[CommandOpcode_BindVertexBuffer] = &VulkanCommandListEncoder::encodeBindVertexBuffer;
+        table[CommandOpcode_BindIndexBuffer] = &VulkanCommandListEncoder::encodeBindIndexBuffer;
+        table[CommandOpcode_SetViewport] = &VulkanCommandListEncoder::encodeSetViewport;
+        table[CommandOpcode_SetScissor] = &VulkanCommandListEncoder::encodeSetScissor;
         return table;
     }();
 
@@ -38,6 +53,8 @@ VkResult VulkanCommandListEncoder::encode(const CommandStreamChunk& chunk, State
         if (opcode < instructionTable.size() && instructionTable[opcode] != nullptr)
         {
             (this->*instructionTable[opcode])(chunk, address, tracker);
+            if (m_result != VK_SUCCESS)
+                return m_result;
         }
 
         address += CommandHeader::packetSizeBytes(header);
@@ -53,7 +70,7 @@ void VulkanCommandListEncoder::encodeBegin(const CommandStreamChunk& chunk, UPtr
     VkFormat formats[8] = { };
 
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = chunk.type == Instance_Dynamic ? VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT : 0;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (chunk.type == CommandType_Bundle)
     {
         if (chunk.flags & CommandStreamChunk::Flag_InRenderPass)
@@ -62,24 +79,46 @@ void VulkanCommandListEncoder::encodeBegin(const CommandStreamChunk& chunk, UPtr
             inheritanceInfo.pNext = &renderingInfo;
             renderingInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO;
             BindRenderTargetsHeader* rtHeader = reinterpret_cast<BindRenderTargetsHeader*>(chunk.inheritanceDataAddress);
+            if (!rtHeader || rtHeader->numRenderTargets > 8)
+            {
+                R_ERROR("Vulkan", "Invalid bundle render target inheritance.");
+                m_result = VK_ERROR_INITIALIZATION_FAILED;
+                return;
+            }
             renderingInfo.colorAttachmentCount = rtHeader->numRenderTargets;
             renderingInfo.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
-            ResourceView* views = reinterpret_cast<ResourceView*>(reinterpret_cast<UPtr>(rtHeader) + sizeof(BindRenderTargetsHeader));
+            const RenderPassAttachment* views = reinterpret_cast<const RenderPassAttachment*>(reinterpret_cast<UPtr>(rtHeader) + sizeof(BindRenderTargetsHeader));
             for (uint i = 0; i < rtHeader->numRenderTargets; ++i)
             {
-                ResourceView view = views[i];
-                Descriptor* descriptor = reinterpret_cast<Descriptor*>(view);
+                ResourceView view = views[i].view;
+                const Descriptor* descriptor = tracker.device.findResourceView(view);
+                if (!descriptor || descriptor->viewType != ResourceViewType_RenderTarget)
+                {
+                    R_ERROR("Vulkan", "Invalid bundle render target view.");
+                    m_result = VK_ERROR_INITIALIZATION_FAILED;
+                    return;
+                }
                 formats[i] = Vulkan::getVulkanFormat(descriptor->format);
             }
 
             renderingInfo.pColorAttachmentFormats = formats;
             if (rtHeader->hasDepthStencil)
             {
-                ResourceView depthStencilView = views[rtHeader->numRenderTargets];
-                Descriptor* descriptor = reinterpret_cast<Descriptor*>(depthStencilView);
-                renderingInfo.depthAttachmentFormat = Vulkan::getVulkanFormat(descriptor->format);
-                renderingInfo.stencilAttachmentFormat = Vulkan::getVulkanFormat(descriptor->format);
+                ResourceView depthStencilView = views[rtHeader->numRenderTargets].view;
+                const Descriptor* descriptor = tracker.device.findResourceView(depthStencilView);
+                if (!descriptor || descriptor->viewType != ResourceViewType_DepthStencil)
+                {
+                    R_ERROR("Vulkan", "Invalid bundle depth-stencil view.");
+                    m_result = VK_ERROR_INITIALIZATION_FAILED;
+                    return;
+                }
+                VkFormat format = Vulkan::getVulkanFormat(descriptor->format);
+                VkImageAspectFlags aspects = Vulkan::getImageAspectFlags(format);
+                if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+                    renderingInfo.depthAttachmentFormat = format;
+                if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+                    renderingInfo.stencilAttachmentFormat = format;
             }
         }
 
@@ -94,14 +133,14 @@ void VulkanCommandListEncoder::encodeBegin(const CommandStreamChunk& chunk, UPtr
         beginInfo.pInheritanceInfo = nullptr;
     }
 
-    vkBeginCommandBuffer(tracker.commandbuffer, &beginInfo);
+    m_result = vkBeginCommandBuffer(tracker.commandbuffer, &beginInfo);
 }
 
 void VulkanCommandListEncoder::encodeEnd(const CommandStreamChunk&, UPtr, StateTracker& tracker)
 {
     endRenderPass(tracker);
     flushBarriers(tracker);
-    vkEndCommandBuffer(tracker.commandbuffer);
+    m_result = vkEndCommandBuffer(tracker.commandbuffer);
 }
 
 void VulkanCommandListEncoder::encodeBarrierTransition(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
@@ -112,6 +151,8 @@ void VulkanCommandListEncoder::encodeBarrierTransition(const CommandStreamChunk&
         R_ERROR("Vulkan", "Bundles can not have barriers! Barriers must be executed on primary command lists!");
         return;
     }
+    if (!barriers.empty())
+        flushBarriers(tracker);
 
     BarrierTransitionHeader* transitionHeader = reinterpret_cast<BarrierTransitionHeader*>(address + sizeof(CommandHeader));
     const uint numTransitions = transitionHeader->numTransitions;
@@ -119,7 +160,6 @@ void VulkanCommandListEncoder::encodeBarrierTransition(const CommandStreamChunk&
     for (uint i = 0; i < numTransitions; ++i)
     {
         const Transition& transition = transitions[i];
-        R_ASSERT_FORMAT(transition.oldState != transition.newState, "Transition states are the same! Old state: %d, New state: %d, ignoring...", transition.oldState, transition.newState);
         if (transition.oldState == transition.newState) continue;
 
         VulkanResource* nativeResource = static_cast<VulkanResource*>(transition.resource);
@@ -134,10 +174,10 @@ void VulkanCommandListEncoder::encodeBarrierTransition(const CommandStreamChunk&
             memoryBarrier.dstAccessMask = getDesiredResourceStateAccessMask(transition.newState);
             memoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             memoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            memoryBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            memoryBarrier.subresourceRange.aspectMask = getImageAspectFlags(nativeResource->getDefaultViewFormat());
             memoryBarrier.subresourceRange.baseArrayLayer = 0;
             memoryBarrier.subresourceRange.baseMipLevel = 0;
-            memoryBarrier.subresourceRange.layerCount = 1;
+            memoryBarrier.subresourceRange.layerCount = nativeResource->getDescription().depthOrArraySize;
             memoryBarrier.subresourceRange.levelCount = 1;
 
             VkPipelineStageFlags srcPipelineStage = getDestinationPipelineStage(memoryBarrier.srcAccessMask);
@@ -173,20 +213,18 @@ void VulkanCommandListEncoder::encodeExecuteBundles(const CommandStreamChunk&, U
     {
         CommandList* bundleList = bundles[i];
         VkCommandBuffer secondary = nullptr;
-        do 
         {
-            // Check for secondary command buffer (bundle.) Bundle doesn't need to be finished recording, it just needs 
-            // to be allocated by the time the execution call is recorded on this primary command buffer, otherwise we wait 
-            // until it exists in the global context.
-            // Before we finally submit this command buffer, the frame processor will wait until all bundles have completed,
-            // so we should be safe by then.
             ScopedLock _lock(tracker.global.secondaryCommandBufferMutex);
             auto it = tracker.global.secondaryCommandBufferMap.find(bundleList->getId());
             if (it != tracker.global.secondaryCommandBufferMap.end())
-            {
                 secondary = it->second;
-            }
-        } while (secondary == nullptr);
+        }
+        if (!secondary)
+        {
+            R_ERROR("Vulkan", "Bundle command buffer was not encoded.");
+            m_result = VK_ERROR_INITIALIZATION_FAILED;
+            return;
+        }
         bundleBuffers[i] = secondary;
     }
     vkCmdExecuteCommands(tracker.commandbuffer, numBundles, bundleBuffers.data());
@@ -215,6 +253,35 @@ void VulkanCommandListEncoder::encodeClearRenderTarget(const CommandStreamChunk&
     vkCmdClearAttachments(tracker.commandbuffer, 1, &clearAttachment, 1, &clearRect);
 }
 
+void VulkanCommandListEncoder::encodeClearDepthStencil(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    const auto* command = reinterpret_cast<const ClearDepthStencilHeader*>(address + sizeof(CommandHeader));
+    VkImageAspectFlags aspects = 0;
+    if (command->clearFlags & ClearFlag_Depth) aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (command->clearFlags & ClearFlag_Stencil) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    const Rect& rect = command->rect;
+    const bool validRect = rect.x >= 0 && rect.y >= 0 && rect.width >= 1 && rect.height >= 1 &&
+        static_cast<double>(rect.x) <= INT32_MAX && static_cast<double>(rect.y) <= INT32_MAX &&
+        static_cast<double>(rect.x) + rect.width <= m_renderExtent.width &&
+        static_cast<double>(rect.y) + rect.height <= m_renderExtent.height;
+    if (!isInRenderPass() || !aspects || (aspects & ~m_depthStencilAspects) || !validRect ||
+        (command->clearFlags & ~(ClearFlag_Depth | ClearFlag_Stencil)) ||
+        ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) && !(command->clearDepth >= 0.0f && command->clearDepth <= 1.0f)))
+    {
+        R_ERROR("Vulkan", "Invalid depth-stencil clear or missing attachment.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    VkClearAttachment attachment = {};
+    attachment.aspectMask = aspects;
+    attachment.clearValue.depthStencil = { command->clearDepth, command->clearStencil };
+    VkClearRect clearRect = {};
+    clearRect.rect.offset = { static_cast<int32_t>(rect.x), static_cast<int32_t>(rect.y) };
+    clearRect.rect.extent = { static_cast<uint32_t>(rect.width), static_cast<uint32_t>(rect.height) };
+    clearRect.layerCount = 1;
+    vkCmdClearAttachments(tracker.commandbuffer, 1, &attachment, 1, &clearRect);
+}
+
 void VulkanCommandListEncoder::encodeBindRenderTargets(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
 {
     BindRenderTargetsHeader* renderTargetsHeader = reinterpret_cast<BindRenderTargetsHeader*>(address + sizeof(CommandHeader));
@@ -233,10 +300,460 @@ void VulkanCommandListEncoder::encodeBindPipeline(const CommandStreamChunk& chun
     BindPipelineCommand* pipelineCommand = reinterpret_cast<BindPipelineCommand*>(address + sizeof(CommandHeader));
     const PipelineId id = pipelineCommand->pipeline;
     PipelineOut pipelineOut = tracker.pipelineSystem.getPipeline(id);
-    R_ASSERT(pipelineOut.isValid());
+    if (!pipelineOut.isValid())
+    {
+        R_ERROR("Vulkan", "Cannot bind an invalid pipeline.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    if (m_currentPipeline.layout != pipelineOut.layout || m_currentPipeline.bindPoint != pipelineOut.bindPoint)
+    {
+        const PipelineLayout& next = *pipelineOut.layout;
+        uint resourceCount = 0, samplerCount = 0;
+        for (uint i = 0; i < next.numBinds(); ++i)
+        {
+            const auto bind = next.getBind(i);
+            (bind.type == DescriptorType_Sampler ? samplerCount : resourceCount) += bind.descriptorCount;
+        }
+        std::vector<ResourceView> resources(resourceCount, 0);
+        std::vector<SamplerId> samplers(samplerCount, 0);
+        if (m_currentPipeline.isValid())
+        {
+            const PipelineLayout& previous = *m_currentPipeline.layout;
+            uint compatibleSets = 0;
+            while (compatibleSets < previous.numSets() && compatibleSets < next.numSets() &&
+                previous.setId(compatibleSets) == next.setId(compatibleSets))
+                ++compatibleSets;
+            for (uint i = 0; i < next.numBinds(); ++i)
+            {
+                const auto target = next.getBind(i);
+                if (target.space >= compatibleSets) continue;
+                for (uint j = 0; j < previous.numBinds(); ++j)
+                {
+                    const auto source = previous.getBind(j);
+                    if (source.space != target.space || source.binding != target.binding ||
+                        source.type != target.type || source.dimension != target.dimension ||
+                        source.descriptorCount != target.descriptorCount)
+                        continue;
+                    if (target.type == DescriptorType_Sampler &&
+                        source.tableOffset + source.descriptorCount <= m_samplerTable.size())
+                        std::copy_n(m_samplerTable.begin() + source.tableOffset, source.descriptorCount,
+                            samplers.begin() + target.tableOffset);
+                    else if (target.type != DescriptorType_Sampler &&
+                        source.tableOffset + source.descriptorCount <= m_resourceTable.size())
+                        std::copy_n(m_resourceTable.begin() + source.tableOffset, source.descriptorCount,
+                            resources.begin() + target.tableOffset);
+                    break;
+                }
+            }
+        }
+        m_resourceTable = std::move(resources);
+        m_samplerTable = std::move(samplers);
+        m_persistentResourceTable = 0;
+        m_persistentSamplerTable = 0;
+        m_descriptorsDirty = true;
+    }
     vkCmdBindPipeline(tracker.commandbuffer, pipelineOut.bindPoint, pipelineOut.handle);
     // Make sure we hold onto the pipeline we just bound.
     m_currentPipeline = pipelineOut;
+}
+
+void VulkanCommandListEncoder::encodeBindResourceTable(const CommandStreamChunk&, UPtr address, StateTracker&)
+{
+    const auto* command = reinterpret_cast<const BindResourceTableCommand*>(address + sizeof(CommandHeader));
+    if (!m_currentPipeline.isValid() || !command->resourceTablePtr || command->sizeBytes % sizeof(ResourceView))
+    {
+        R_ERROR("Vulkan", "Invalid resource table or no bound pipeline.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    const auto* entries = reinterpret_cast<const ResourceView*>(command->resourceTablePtr);
+    m_resourceTable.assign(entries, entries + command->sizeBytes / sizeof(ResourceView));
+    m_persistentResourceTable = 0;
+    m_descriptorsDirty = true;
+}
+
+void VulkanCommandListEncoder::encodeBindSamplerTable(const CommandStreamChunk&, UPtr address, StateTracker&)
+{
+    const auto* command = reinterpret_cast<const BindSamplerTableCommand*>(address + sizeof(CommandHeader));
+    if (!m_currentPipeline.isValid() || !command->samplerTablePtr || command->sizeBytes % sizeof(SamplerId))
+    {
+        R_ERROR("Vulkan", "Invalid sampler table or no bound pipeline.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    const auto* entries = reinterpret_cast<const SamplerId*>(command->samplerTablePtr);
+    m_samplerTable.assign(entries, entries + command->sizeBytes / sizeof(SamplerId));
+    m_persistentSamplerTable = 0;
+    m_descriptorsDirty = true;
+}
+
+void VulkanCommandListEncoder::encodeBindPersistentResourceTable(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    const auto* command = reinterpret_cast<const BindPersistentTableCommand*>(address + sizeof(CommandHeader));
+    if (!m_currentPipeline.isValid() ||
+        !tracker.device.getPersistentResourceTable({command->handle}, *m_currentPipeline.layout, m_resourceTable))
+    {
+        R_ERROR("Vulkan", "Invalid or incompatible persistent resource table.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    m_persistentResourceTable = command->handle;
+    m_descriptorsDirty = true;
+}
+
+void VulkanCommandListEncoder::encodeBindPersistentSamplerTable(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    const auto* command = reinterpret_cast<const BindPersistentTableCommand*>(address + sizeof(CommandHeader));
+    if (!m_currentPipeline.isValid() ||
+        !tracker.device.getPersistentSamplerTable({command->handle}, *m_currentPipeline.layout, m_samplerTable))
+    {
+        R_ERROR("Vulkan", "Invalid or incompatible persistent sampler table.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    m_persistentSamplerTable = command->handle;
+    m_descriptorsDirty = true;
+}
+
+bool VulkanCommandListEncoder::bindDescriptors(StateTracker& tracker)
+{
+    if (!m_currentPipeline.isValid())
+    {
+        R_ERROR("Vulkan", "Draw or dispatch requires a bound pipeline.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return false;
+    }
+    if (!m_descriptorsDirty)
+        return true;
+    const PipelineLayout& layout = *m_currentPipeline.layout;
+    if (layout.numSets() == 0)
+    {
+        m_descriptorsDirty = false;
+        return true;
+    }
+
+    uint resourceCount = 0, samplerCount = 0;
+    DescriptorPool::Description poolDescription = {};
+    for (uint i = 0; i < layout.numBinds(); ++i)
+    {
+        const auto binding = layout.getBind(i);
+        uint& count = binding.type == DescriptorType_Sampler ? samplerCount : resourceCount;
+        count += binding.descriptorCount;
+        switch (Descriptor::resolveType(binding.type, binding.dimension))
+        {
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                poolDescription.numUniformBuffers += binding.descriptorCount; break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                poolDescription.numStorageBuffers += binding.descriptorCount; break;
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+                poolDescription.numSampledImages += binding.descriptorCount; break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                poolDescription.numStorageImages += binding.descriptorCount; break;
+            case VK_DESCRIPTOR_TYPE_SAMPLER:
+                poolDescription.numSamplers += binding.descriptorCount; break;
+            default: break;
+        }
+    }
+    if (m_resourceTable.size() != resourceCount || m_samplerTable.size() != samplerCount)
+    {
+        R_ERROR("Vulkan", "Descriptor table size does not match the bound pipeline layout.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return false;
+    }
+
+    const bool persistent = (resourceCount == 0 || m_persistentResourceTable) &&
+        (samplerCount == 0 || m_persistentSamplerTable) &&
+        (m_persistentResourceTable || m_persistentSamplerTable);
+    const uint minimumPoolSize = persistent ? 1u : 1000u;
+    poolDescription.maxSets = std::max(minimumPoolSize, layout.numSets());
+    poolDescription.numUniformBuffers = std::max(minimumPoolSize, poolDescription.numUniformBuffers);
+    poolDescription.numStorageBuffers = std::max(minimumPoolSize, poolDescription.numStorageBuffers);
+    poolDescription.numSampledImages = std::max(minimumPoolSize, poolDescription.numSampledImages);
+    poolDescription.numStorageImages = std::max(minimumPoolSize, poolDescription.numStorageImages);
+    poolDescription.numSamplers = std::max(minimumPoolSize, poolDescription.numSamplers);
+    VulkanDevice::PersistentDescriptorKey cacheKey;
+    std::unique_lock<std::mutex> cacheLock(tracker.device.persistentDescriptorMutex(), std::defer_lock);
+    if (persistent)
+    {
+        cacheLock.lock();
+        cacheKey = {m_persistentResourceTable, m_persistentSamplerTable};
+        for (uint i = 0; i < layout.numSets(); ++i)
+            cacheKey.push_back(layout.setId(i));
+        const auto* cached = tracker.device.findPersistentDescriptorSets(cacheKey);
+        if (cached)
+        {
+            vkCmdBindDescriptorSets(tracker.commandbuffer, m_currentPipeline.bindPoint, layout.getHandle(),
+                0, static_cast<uint32_t>(cached->size()), cached->data(), 0, nullptr);
+            m_descriptorsDirty = false;
+            return true;
+        }
+    }
+
+    struct PoolCleanup
+    {
+        VkDevice device;
+        DescriptorPool pool;
+        ~PoolCleanup() { pool.release(device); }
+    } persistentPool{m_device, {}};
+    std::vector<VkDescriptorSet> sets(layout.numSets());
+    VkResult result = VK_ERROR_OUT_OF_POOL_MEMORY;
+    if (persistent)
+    {
+        result = persistentPool.pool.initialize(m_device, poolDescription, DescriptorPoolType_Static);
+        if (result == VK_SUCCESS)
+            result = persistentPool.pool.allocate(m_device, layout.numSets(), layout.natives(), sets.data());
+    }
+    else
+    {
+        for (auto& pool : tracker.descriptorPoolContext.dynamic)
+        {
+            result = pool.allocate(m_device, layout.numSets(), layout.natives(), sets.data());
+            if (result == VK_SUCCESS) break;
+            if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL) break;
+        }
+        if (result == VK_ERROR_OUT_OF_POOL_MEMORY || result == VK_ERROR_FRAGMENTED_POOL)
+        {
+            tracker.descriptorPoolContext.dynamic.emplace_back();
+            auto& pool = tracker.descriptorPoolContext.dynamic.back();
+            result = pool.initialize(m_device, poolDescription, DescriptorPoolType_Static);
+            if (result == VK_SUCCESS)
+                result = pool.allocate(m_device, layout.numSets(), layout.natives(), sets.data());
+            else
+                tracker.descriptorPoolContext.dynamic.pop_back();
+        }
+    }
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to allocate descriptor sets (VkResult %d).", result);
+        m_result = result;
+        return false;
+    }
+
+    std::vector<VkWriteDescriptorSet> writes;
+    std::vector<VkDescriptorBufferInfo> buffers;
+    std::vector<VkDescriptorImageInfo> images;
+    writes.reserve(resourceCount + samplerCount);
+    buffers.reserve(resourceCount);
+    images.reserve(resourceCount + samplerCount);
+    const VkPhysicalDeviceLimits limits = VulkanAdapter::gatherProperties(tracker.device.getAdapter()->get()).limits;
+    for (uint i = 0; i < layout.numBinds(); ++i)
+    {
+        const auto binding = layout.getBind(i);
+        const VkDescriptorType descriptorType = Descriptor::resolveType(binding.type, binding.dimension);
+        for (uint element = 0; element < binding.descriptorCount; ++element)
+        {
+            VkWriteDescriptorSet write = {};
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = sets[binding.space];
+            write.dstBinding = binding.binding;
+            write.dstArrayElement = element;
+            write.descriptorCount = 1;
+            write.descriptorType = descriptorType;
+            if (binding.type == DescriptorType_Sampler)
+            {
+                VkSampler sampler = tracker.device.getSampler(m_samplerTable[binding.tableOffset + element]);
+                if (!sampler)
+                {
+                    R_ERROR("Vulkan", "Descriptor table contains an invalid sampler.");
+                    m_result = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                images.push_back({});
+                images.back().sampler = sampler;
+                write.pImageInfo = &images.back();
+            }
+            else
+            {
+                const Descriptor* descriptor = tracker.device.findResourceView(m_resourceTable[binding.tableOffset + element]);
+                const ResourceViewType expected = binding.type == DescriptorType_ConstantBuffer ? ResourceViewType_ConstantBuffer :
+                    binding.type == DescriptorType_ShaderResource ? ResourceViewType_ShaderResource : ResourceViewType_UnorderedAccess;
+                if (!descriptor || !descriptor->resource || descriptor->resource->getDevice() != m_device ||
+                    descriptor->viewType != expected || descriptor->dimension != binding.dimension)
+                {
+                    R_ERROR("Vulkan", "Descriptor table contains an incompatible resource view.");
+                    m_result = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                if (descriptor->resource->isBuffer())
+                {
+                    BufferView view = {};
+                    std::memcpy(&view, &descriptor->handle, sizeof(view));
+                    const VkDeviceSize alignment = descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                        ? limits.minUniformBufferOffsetAlignment : limits.minStorageBufferOffsetAlignment;
+                    const VkDeviceSize maxRange = descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                        ? limits.maxUniformBufferRange : limits.maxStorageBufferRange;
+                    if (!view.sizeBytes || view.sizeBytes > maxRange || (alignment && view.offset % alignment))
+                    {
+                        R_ERROR("Vulkan", "Buffer descriptor range or alignment is invalid.");
+                        m_result = VK_ERROR_INITIALIZATION_FAILED;
+                        return false;
+                    }
+                    buffers.push_back({descriptor->resource->getAs<VkBuffer>(), view.offset, view.sizeBytes});
+                    write.pBufferInfo = &buffers.back();
+                }
+                else
+                {
+                    images.push_back({});
+                    images.back().imageView = descriptor->getAs<VkImageView>();
+                    images.back().imageLayout = binding.type == DescriptorType_UnorderedAccess
+                        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    write.pImageInfo = &images.back();
+                }
+            }
+            writes.push_back(write);
+        }
+    }
+    vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    vkCmdBindDescriptorSets(tracker.commandbuffer, m_currentPipeline.bindPoint, layout.getHandle(),
+        0, layout.numSets(), sets.data(), 0, nullptr);
+    if (persistent)
+        tracker.device.storePersistentDescriptorSets(std::move(cacheKey), std::move(persistentPool.pool), std::move(sets));
+    m_descriptorsDirty = false;
+    return true;
+}
+
+void VulkanCommandListEncoder::encodeDispatch(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    if (m_currentPipeline.bindPoint != VK_PIPELINE_BIND_POINT_COMPUTE || !bindDescriptors(tracker))
+    {
+        if (m_result == VK_SUCCESS)
+        {
+            R_ERROR("Vulkan", "Dispatch requires a compute pipeline.");
+            m_result = VK_ERROR_INITIALIZATION_FAILED;
+        }
+        return;
+    }
+    flushBarriers(tracker);
+    const auto* command = reinterpret_cast<const DispatchCommand*>(address + sizeof(CommandHeader));
+    vkCmdDispatch(tracker.commandbuffer, command->x, command->y, command->z);
+}
+
+void VulkanCommandListEncoder::encodeDraw(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
+{
+    if (!isInRenderPass() && !(chunk.type == CommandType_Bundle && (chunk.flags & CommandStreamChunk::Flag_InRenderPass)))
+    {
+        R_ERROR("Vulkan", "Draw requires an active render pass.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    if (m_currentPipeline.bindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS || !bindDescriptors(tracker))
+    {
+        if (m_result == VK_SUCCESS)
+        {
+            R_ERROR("Vulkan", "Draw requires a graphics pipeline.");
+            m_result = VK_ERROR_INITIALIZATION_FAILED;
+        }
+        return;
+    }
+    const auto* command = reinterpret_cast<const DrawInstancedCommand*>(address + sizeof(CommandHeader));
+    vkCmdDraw(tracker.commandbuffer, command->vertexCount, command->instanceCount, command->baseVertex, command->baseInstance);
+}
+
+void VulkanCommandListEncoder::encodeBindVertexBuffer(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    const auto* command = reinterpret_cast<const BindVertexBufferCommand*>(address + sizeof(CommandHeader));
+    const auto limits = VulkanAdapter::gatherProperties(tracker.device.getAdapter()->get()).limits;
+    if (!tracker.device.ownsResource(command->buffer) || command->binding >= limits.maxVertexInputBindings)
+    {
+        R_ERROR("Vulkan", "Invalid vertex buffer or binding index.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    auto* buffer = static_cast<VulkanResource*>(command->buffer);
+    if (!buffer->isBuffer() || !(buffer->getDescription().usage & ResourceUsage_VertexBuffer) ||
+        command->offsetBytes >= buffer->getDescription().width)
+    {
+        R_ERROR("Vulkan", "Invalid vertex buffer usage or offset.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    VkBuffer native = buffer->getAs<VkBuffer>();
+    VkDeviceSize offset = command->offsetBytes;
+    vkCmdBindVertexBuffers(tracker.commandbuffer, command->binding, 1, &native, &offset);
+}
+
+void VulkanCommandListEncoder::encodeBindIndexBuffer(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    const auto* command = reinterpret_cast<const BindIndexBufferCommand*>(address + sizeof(CommandHeader));
+    if (!tracker.device.ownsResource(command->buffer) ||
+        (command->type != IndexType_Unsigned16 && command->type != IndexType_Unsigned32))
+    {
+        R_ERROR("Vulkan", "Invalid index buffer or index type.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    auto* buffer = static_cast<VulkanResource*>(command->buffer);
+    const U32 elementSize = command->type == IndexType_Unsigned16 ? 2 : 4;
+    if (!buffer->isBuffer() || !(buffer->getDescription().usage & ResourceUsage_IndexBuffer) ||
+        command->offsetBytes >= buffer->getDescription().width || command->offsetBytes % elementSize)
+    {
+        R_ERROR("Vulkan", "Invalid index buffer usage or offset.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    vkCmdBindIndexBuffer(tracker.commandbuffer, buffer->getAs<VkBuffer>(), command->offsetBytes,
+        elementSize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    m_indexBufferSize = buffer->getDescription().width;
+    m_indexBufferOffset = command->offsetBytes;
+    m_indexElementSize = elementSize;
+}
+
+void VulkanCommandListEncoder::encodeDrawIndexed(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
+{
+    if (!isInRenderPass() && !(chunk.type == CommandType_Bundle && (chunk.flags & CommandStreamChunk::Flag_InRenderPass)))
+    {
+        R_ERROR("Vulkan", "Indexed draw requires an active render pass.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    const auto* command = reinterpret_cast<const DrawIndexedInstancedCommand*>(address + sizeof(CommandHeader));
+    if (!m_indexElementSize || (U64(command->startIndex) + command->indexCount) * m_indexElementSize >
+        m_indexBufferSize - m_indexBufferOffset)
+    {
+        R_ERROR("Vulkan", "Indexed draw exceeds the bound index buffer or no index buffer is bound.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    if (m_currentPipeline.bindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS || !bindDescriptors(tracker))
+    {
+        if (m_result == VK_SUCCESS)
+        {
+            R_ERROR("Vulkan", "Indexed draw requires a graphics pipeline.");
+            m_result = VK_ERROR_INITIALIZATION_FAILED;
+        }
+        return;
+    }
+    vkCmdDrawIndexed(tracker.commandbuffer, command->indexCount, command->instanceCount,
+        command->startIndex, command->baseVertex, command->startInstance);
+}
+
+void VulkanCommandListEncoder::encodeSetViewport(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    const Viewport& viewport = reinterpret_cast<SetViewportCommand*>(address + sizeof(CommandHeader))->viewport;
+
+    VkViewport vkViewport = { };
+    vkViewport.x = viewport.x;
+    vkViewport.y = viewport.y;
+    vkViewport.width = viewport.width;
+    vkViewport.height = viewport.height;
+    vkViewport.minDepth = viewport.minDepth;
+    vkViewport.maxDepth = viewport.maxDepth;
+
+    vkCmdSetViewport(tracker.commandbuffer, 0, 1, &vkViewport);
+}
+
+void VulkanCommandListEncoder::encodeSetScissor(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    const Rect& scissor = reinterpret_cast<SetScissorCommand*>(address + sizeof(CommandHeader))->scissor;
+
+    VkRect2D vkScissor = { };
+    vkScissor.offset.x = static_cast<int32_t>(scissor.x);
+    vkScissor.offset.y = static_cast<int32_t>(scissor.y);
+    vkScissor.extent.width = static_cast<uint32_t>(scissor.width);
+    vkScissor.extent.height = static_cast<uint32_t>(scissor.height);
+
+    vkCmdSetScissor(tracker.commandbuffer, 0, 1, &vkScissor);
 }
 
 void VulkanCommandListEncoder::endRenderPass(StateTracker& tracker)
@@ -245,6 +762,8 @@ void VulkanCommandListEncoder::endRenderPass(StateTracker& tracker)
     {
         vkCmdEndRendering(tracker.commandbuffer);
         setInRenderPass(false);
+        m_depthStencilAspects = 0;
+        m_renderExtent = {};
     }
 }
 
@@ -253,6 +772,12 @@ void VulkanCommandListEncoder::beginRenderPass(StateTracker& tracker, UPtr rende
     BindRenderTargetsHeader* renderTargetsHeader = (BindRenderTargetsHeader*)(renderpassAddress + sizeof(CommandHeader));
     if (renderTargetsHeader->numRenderTargets == 0 && renderTargetsHeader->hasDepthStencil == 0)
     {
+        return;
+    }
+    if (renderTargetsHeader->numRenderTargets > 8)
+    {
+        R_ERROR("Vulkan", "Too many render targets.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
         return;
     }
     VkRenderingInfo renderingInfo = { };
@@ -273,23 +798,36 @@ void VulkanCommandListEncoder::beginRenderPass(StateTracker& tracker, UPtr rende
     VkRenderingAttachmentInfo stencilAttachment = { };
     
     RenderPassAttachment* viewId = reinterpret_cast<RenderPassAttachment*>((UPtr)renderTargetsHeader + sizeof(BindRenderTargetsHeader));
-    VkExtent2D extent = { };
+    VkExtent2D extent = { UINT32_MAX, UINT32_MAX };
     for (uint i = 0; i < renderTargetsHeader->numRenderTargets; ++i)
     {
-        Descriptor* nativeView = reinterpret_cast<Descriptor*>(viewId[i].view);   
+        const Descriptor* nativeView = tracker.device.findResourceView(viewId[i].view);
+        if (!nativeView || nativeView->viewType != ResourceViewType_RenderTarget)
+        {
+            R_ERROR("Vulkan", "Invalid render target view.");
+            m_result = VK_ERROR_INITIALIZATION_FAILED;
+            return;
+        }
         colorAttachments[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         colorAttachments[i].imageView = nativeView->getAs<VkImageView>();
         colorAttachments[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         colorAttachments[i].loadOp = Vulkan::getAttachmentLoadOp(viewId[i].loadOp);
         colorAttachments[i].storeOp = Vulkan::getAttachmentStoreOp(viewId[i].storeOp);
 
-        extent.width = Math::maximum(extent.width, nativeView->resource->getWidth());
-        extent.height = Math::maximum(extent.height, nativeView->resource->getHeight());
+        std::copy_n(viewId[i].clearColor, 4, colorAttachments[i].clearValue.color.float32);
+        extent.width = std::min(extent.width, nativeView->resource->getWidth());
+        extent.height = std::min(extent.height, nativeView->resource->getHeight());
     }
 
     if (renderTargetsHeader->hasDepthStencil)
     {
-        Descriptor* nativeView = reinterpret_cast<Descriptor*>(&viewId[renderTargetsHeader->numRenderTargets].view);
+        const Descriptor* nativeView = tracker.device.findResourceView(viewId[renderTargetsHeader->numRenderTargets].view);
+        if (!nativeView || nativeView->viewType != ResourceViewType_DepthStencil)
+        {
+            R_ERROR("Vulkan", "Invalid depth-stencil view.");
+            m_result = VK_ERROR_INITIALIZATION_FAILED;
+            return;
+        }
         depthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         depthAttachment.imageView = nativeView->getAs<VkImageView>();
         depthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -300,17 +838,22 @@ void VulkanCommandListEncoder::beginRenderPass(StateTracker& tracker, UPtr rende
         stencilAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         stencilAttachment.loadOp = Vulkan::getAttachmentLoadOp(viewId[renderTargetsHeader->numRenderTargets].loadOp);
         stencilAttachment.storeOp = Vulkan::getAttachmentStoreOp(viewId[renderTargetsHeader->numRenderTargets].storeOp);
-        renderingInfo.pDepthAttachment = &depthAttachment;
-        renderingInfo.pStencilAttachment = &stencilAttachment;
+        VkImageAspectFlags aspects = Vulkan::getImageAspectFlags(Vulkan::getVulkanFormat(nativeView->format));
+        m_depthStencilAspects = aspects;
+        if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+            renderingInfo.pDepthAttachment = &depthAttachment;
+        if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+            renderingInfo.pStencilAttachment = &stencilAttachment;
 
-        extent.width = Math::maximum(extent.width, nativeView->resource->getWidth());
-        extent.height = Math::maximum(extent.height, nativeView->resource->getHeight());
+        extent.width = std::min(extent.width, nativeView->resource->getWidth());
+        extent.height = std::min(extent.height, nativeView->resource->getHeight());
     }
 
     renderingInfo.renderArea.extent = extent;
     renderingInfo.pColorAttachments = colorAttachments;
 
     vkCmdBeginRendering(tracker.commandbuffer, &renderingInfo);
+    m_renderExtent = extent;
     setInRenderPass(true);
 }
 
@@ -329,6 +872,7 @@ void VulkanCommandListEncoder::flushBarriers(StateTracker& tracker)
         it.second.imageBarriers.clear();
         it.second.bufferBarriers.clear();
     }
+    barriers.clear();
 }
 } // Vulkan
 } // RenderApi

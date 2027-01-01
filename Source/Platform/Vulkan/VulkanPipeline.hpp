@@ -11,6 +11,7 @@
 #include "VulkanCommon.hpp"
 
 #include <unordered_map>
+#include <map>
 #include <tuple>
 
 namespace Recluse {
@@ -22,7 +23,7 @@ class VulkanAdapter;
 class PipelineLayout
 {
 public:
-    typedef U64 Id;
+    typedef std::vector<DescriptorSetLayout::Id> Id;
     typedef std::tuple<DescriptorSetLayout::Id, VkDescriptorSetLayout> SetLayout;
     
     struct Description {
@@ -30,6 +31,9 @@ public:
     };
 
     PipelineLayout(VkPipelineLayout layout = VK_NULL_HANDLE) : m_handle(layout) {}
+    PipelineLayout(VkPipelineLayout layout, const VkDescriptorSetLayout* natives,
+        const DescriptorSetLayout::Id* ids, uint count,
+        const DescriptorTableLayout* entries, uint entryCount);
     void release(VkDevice device) {
         if (m_handle != VK_NULL_HANDLE) {
             vkDestroyPipelineLayout(device, m_handle, nullptr);
@@ -40,6 +44,7 @@ public:
     uint numSets() const { return m_nativeLayouts.size(); }
     VkPipelineLayout getHandle() const { return m_handle; }
     const VkDescriptorSetLayout* natives() const { return m_nativeLayouts.data(); }
+    DescriptorSetLayout::Id setId(uint i) const { return m_layoutIds[i]; }
     DescriptorSetLayout::Bind getBind(uint i) const { return m_tableBinds[i]; }
     uint numBinds() const { return static_cast<uint>(m_tableBinds.size()); }
 
@@ -71,7 +76,7 @@ struct PipelineData
     PipelineLayout::Id  layoutId;
     VkPipelineBindPoint bindPoint;
 
-    PipelineData(VkPipeline p = VK_NULL_HANDLE, PipelineLayout* l = nullptr, PipelineLayout::Id lid = 0)
+    PipelineData(VkPipeline p = VK_NULL_HANDLE, PipelineLayout* l = nullptr, PipelineLayout::Id lid = {})
         : pipeline(p), layout(l), layoutId(lid) {}
 
     void release(VkDevice device) {
@@ -96,12 +101,15 @@ class PipelineSystem
 {
 public:
     static const uint32_t pipelineCacheVersion;
+    static VkPipelineBindPoint resolveBindPoint(PipelineType type) noexcept;
 
     struct Description {
         const PipelineDescription* pipelineDesc;
         const VkDescriptorSetLayout* layouts;
         const DescriptorSetLayout::Id* ids;
         uint numLayouts;
+        const DescriptorTableLayout* entries;
+        uint numEntries;
     };
 
     PipelineSystem(VulkanAdapter* adapter, VkDevice device, Bool enableCaching = false, const char* cacheFilePath = nullptr)
@@ -116,8 +124,8 @@ public:
     PipelineSystem(const PipelineSystem&) = delete;
     PipelineSystem& operator=(const PipelineSystem&) = delete;
 
-    PipelineSystem(PipelineSystem&& other);
-    PipelineSystem& operator=(PipelineSystem&& other);
+    PipelineSystem(PipelineSystem&& other) noexcept;
+    PipelineSystem& operator=(PipelineSystem&& other) noexcept;
 
     void        release(VkDevice device);
 
@@ -150,7 +158,7 @@ private:
     VkPipeline createRaytracePipeline(VkDevice device, const PipelineDescription::Data& description, VkPipelineLayout layout);
     VkPipeline createMeshPipeline(VkDevice device, const PipelineDescription::Data& description, VkPipelineLayout layout);
 
-    std::unordered_map<PipelineLayout::Id, ref_t<PipelineLayout>>             m_pipelineLayouts;
+    std::map<PipelineLayout::Id, ref_t<PipelineLayout>>                       m_pipelineLayouts;
     std::unordered_map<PipelineId, PipelineData>                              m_pipelines;
 
     VkPipelineCache m_pipelineCache;

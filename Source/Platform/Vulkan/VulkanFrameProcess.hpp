@@ -16,6 +16,7 @@
 #include "VulkanPipeline.hpp"
 
 #include <vector>
+#include <memory>
 
 namespace Recluse {
 namespace RenderApi {
@@ -82,6 +83,10 @@ struct FrameStream
 {
     UPtr baseAddress;
     uint sizeBytes;
+    std::vector<VkFence> fences;
+    std::vector<VkFence> submittedFences;
+    bool processed = false;
+    bool awaitingProcessing = false;
 };
 
 struct GlobalContext
@@ -96,7 +101,6 @@ struct Frame
     arena_allocator<R_KB(4), false, 0>                              frameMemory;
     FrameStream                                                     frameStream;
     std::map<U64, ThreadContext>                                    threadContexts;
-    VkFence                                                         fence;
     VkSemaphore                                                     frameSemaphore;
     GlobalContext                                                   globalContext;
     void                                                            reset(VkDevice device);
@@ -110,6 +114,7 @@ struct StateTracker
     DescriptorPoolContext&              descriptorPoolContext;
     const PipelineSystem&               pipelineSystem;
     const DescriptorSetLayoutSystem&    descriptorSetLayoutSystem;
+    const VulkanDevice&                 device;
 };
 
 class VulkanCommandListEncoder
@@ -130,10 +135,23 @@ private:
     void encodeBarrierTransition(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeExecuteBundles(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeClearRenderTarget(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeClearDepthStencil(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeBindRenderTargets(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeBindPipeline(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeBindResourceTable(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeBindSamplerTable(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeBindPersistentResourceTable(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeBindPersistentSamplerTable(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeDispatch(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeDraw(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeDrawIndexed(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeBindVertexBuffer(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeBindIndexBuffer(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeSetViewport(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeSetScissor(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
 
     void flushBarriers(StateTracker& tracker);
+    bool bindDescriptors(StateTracker& tracker);
 
     void endRenderPass(StateTracker& tracker);
     void beginRenderPass(StateTracker& tracker, UPtr renderpassAddress);
@@ -143,6 +161,17 @@ private:
     VkDevice m_device;
     Bool m_isInRenderPass;
     PipelineOut m_currentPipeline;
+    std::vector<ResourceView> m_resourceTable;
+    std::vector<SamplerId> m_samplerTable;
+    U64 m_persistentResourceTable = 0;
+    U64 m_persistentSamplerTable = 0;
+    bool m_descriptorsDirty = true;
+    VkResult m_result = VK_SUCCESS;
+    VkImageAspectFlags m_depthStencilAspects = 0;
+    VkExtent2D m_renderExtent = {};
+    U64 m_indexBufferSize = 0;
+    U64 m_indexBufferOffset = 0;
+    U32 m_indexElementSize = 0;
 
     struct PipelineStage
     {
@@ -208,14 +237,10 @@ public:
     ResultCode                  signalFences(Fence* fences, uint numFences) override;
     ResultCode                  waitIdle() override;
     void                        release();
+    bool                        ownsFrame(FrameHandle handle) const;
+    bool                        hasUnprocessedFrames() const;
 
 private:
-
-    uint incrementFrameIndex() 
-        { 
-            m_currentFrameIndex = (m_currentFrameIndex + 1) % m_maxFramesInFlight; 
-            return m_currentFrameIndex; 
-        }
 
     uint currentFrameIndex() const { return m_currentFrameIndex; }
 
@@ -224,6 +249,7 @@ private:
     void fillPresent(Frame& frame, VulkanSwapchain* swapchain);
     void fillWaitSemaphores(Frame& frame, CommandQueueType type, VkSemaphore* semaphores, uint numSemaphores);
     void fillSignalSemaphores(Frame& frame, CommandQueueType type, VkSemaphore* semaphores, uint numSemaphores);
+    bool ensureGraphicsSubmission(Frame& frame);
 
     std::vector<Frame>                  m_frames;
     uint                                m_currentFrameIndex;
@@ -232,6 +258,9 @@ private:
     VulkanDevice*                       m_device;
     VulkanDevice::QueueIndices          m_queueIndices;
     VulkanSwapchain*                    m_swapchainRef;
+    bool                                m_frameReady = false;
+    std::unique_ptr<memory_arena>       m_emptyFrameArena;
+    std::unique_ptr<CommandList>        m_emptyFrameList;
 };
 } // Vulkan
 } // RenderApi

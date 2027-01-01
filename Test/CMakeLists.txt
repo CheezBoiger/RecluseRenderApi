@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.5)
 project("RecluseRenderApiTest")
 
 set (RECLUSE_TEST_NAME "RecluseRenderApiTest")
+find_package(Vulkan REQUIRED)
 
 set(RECLUSE_TEST_FILES 
 	${CMAKE_CURRENT_SOURCE_DIR}/Vulkan/VulkanTest.cpp
@@ -29,6 +30,7 @@ FetchContent_MakeAvailable(googletest)
 add_executable(${RECLUSE_TEST_NAME} ${RECLUSE_TEST_FILES})
 
 target_include_directories(${RECLUSE_TEST_NAME} PUBLIC ${RECLUSE_RENDER_API_INCLUDES}
+	${Vulkan_INCLUDE_DIRS}
 	${RECLUSE_FRAMEWORK_PATH}/Include
 	${CMAKE_SOURCE_DIR}/Source
 	${RECLUSE_FRAMEWORK_BUILD_PATH}/Include/RecluseFramework

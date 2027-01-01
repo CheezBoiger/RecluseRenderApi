@@ -9,6 +9,9 @@ namespace RenderApi {
 
 ResultCode FrameProcess::submitCommandLists(CommandQueueType type, CommandList** lists, uint numCommandLists)
 {
+    if (numCommandLists && !lists)
+        return RecluseResult_NullPtrExcept;
+    std::unordered_map<uint, ResourceState> pendingStates;
     for (uint i = 0; i < numCommandLists; ++i)
     {
         if (!lists[i]) return RecluseResult_NullPtrExcept;
@@ -20,7 +23,9 @@ ResultCode FrameProcess::submitCommandLists(CommandQueueType type, CommandList**
             if (!transition) continue;
             Resource* resource = transition->resource;
             if (!resource) continue;
-            ResourceState globalCurrentState = Database::obtainResourceState(resource->getId());
+            auto pending = pendingStates.find(resource->getId().value);
+            ResourceState globalCurrentState = pending == pendingStates.end()
+                ? Database::obtainResourceState(resource->getId()) : pending->second;
             auto it = lists[i]->m_localResourceStateMap.find(resource->getId().value);
             if (it != lists[i]->m_localResourceStateMap.end())
             {
@@ -28,18 +33,16 @@ ResultCode FrameProcess::submitCommandLists(CommandQueueType type, CommandList**
             }
         }
 
-        // Update the global resource state for all resources in the command list.
-        // This is done in order of the command list input (from first to last.) So it assumes 
-        // the command lists are executed in-order, not out-of-order.
         const std::unordered_map<uint, LocalResourceState>& localResourceStateMap = lists[i]->m_localResourceStateMap;
         for (auto& it : localResourceStateMap)
-        {
-            ResourceId resourceId = { it.first };
-            Database::setResourceState(resourceId, it.second.currentState);
-        }
+            pendingStates[it.first] = it.second.currentState;
     }
 
-    return onSubmitCommandLists(type, lists, numCommandLists);
+    ResultCode result = onSubmitCommandLists(type, lists, numCommandLists);
+    if (result == RecluseResult_Ok)
+        for (const auto& state : pendingStates)
+            Database::setResourceState({state.first}, state.second);
+    return result;
 }
 } // RenderApi
 } // Recluse

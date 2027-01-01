@@ -16,12 +16,27 @@
 namespace Recluse {
 namespace RenderApi {
 
+// Note: Identifers are NOT unique, they are potentially different per app run. 
+// do not save them and use on the next run.
+
 typedef U32     PipelineId;
 typedef U32     SamplerId;
 
 typedef U64     ResourceView;
 typedef UPtr    Fence;
 typedef void*   WindowHandle;
+
+struct PersistentResourceTable
+{
+    U64 value = 0;
+    bool isValid() const { return value != 0; }
+};
+
+struct PersistentSamplerTable
+{
+    U64 value = 0;
+    bool isValid() const { return value != 0; }
+};
 
 class ResourceId
 {
@@ -327,6 +342,38 @@ enum DescriptorType
     DescriptorType_UnorderedAccess,
     DescriptorType_Sampler,
     DescriptorType_Count,
+};
+
+enum InputRate
+{
+    InputRate_PerVertex,
+    InputRate_PerInstance,
+};
+
+enum Topology
+{
+    Topology_PointList,
+    Topology_LineList,
+    Topology_LineStrip,
+    Topology_TriangleList,
+    Topology_TriangleStrip,
+    Topology_TriangleFan,
+    Topology_LineListAdjacency,
+    Topology_LineStripAdjacency,
+    Topology_TriangleListAdjacency,
+    Topology_TriangleStripAdjacency,
+    Topology_PatchList
+};
+
+enum SampleCount
+{
+    SampleCount_1,
+    SampleCount_2,
+    SampleCount_4,
+    SampleCount_8,
+    SampleCount_16,
+    SampleCount_32,
+    SampleCount_64
 };
 
 typedef U32 ShaderStageFlags;

@@ -8,6 +8,8 @@
 #include <functional>
 #include <chrono>
 #include <thread>
+#include <atomic>
+#include <algorithm>
 
 namespace Recluse {
 namespace RenderApi {
@@ -19,27 +21,64 @@ VulkanFrameProcess::VulkanFrameProcess(VulkanDevice* device, const VulkanDevice:
     , m_device(device)
     , m_workerPool(description.numCommandListJobThreads)
     , m_queueIndices(queueIndices)
+    , m_swapchainRef(nullptr)
 {
     initialize();
 }
 
 void VulkanFrameProcess::beginFrame(const FrameDescription& frameDescription)
 {
-    uint frameIndex = incrementFrameIndex();
+    if (m_device->submissionFailed())
+    {
+        R_ERROR("Vulkan", "Cannot begin a frame after an unrecoverable frame submission failure.");
+        return;
+    }
+    if (m_frameReady)
+    {
+        R_ERROR("Vulkan", "Cannot begin a frame while another frame is active.");
+        return;
+    }
+    m_frameReady = false;
+    uint frameIndex = (m_currentFrameIndex + 1) % m_maxFramesInFlight;
     VkDevice device = m_device->get();
 
-    vkWaitForFences(device, 1, &m_frames[frameIndex].fence, true, UINT64_MAX);
-    vkResetFences(device, 1, &m_frames[frameIndex].fence);
-
     Frame& frame = m_frames[frameIndex];
+    if (frame.frameStream.awaitingProcessing)
+    {
+        R_ERROR("Vulkan", "Cannot recycle a frame that has not been submitted to the device.");
+        return;
+    }
+    if (frameDescription.swapchain && !m_device->ownsSwapchain(frameDescription.swapchain))
+    {
+        R_ERROR("Vulkan", "The swapchain does not belong to this device.");
+        return;
+    }
+    if (!frame.frameStream.submittedFences.empty())
+    {
+        VkResult result = vkWaitForFences(device, static_cast<uint32_t>(frame.frameStream.submittedFences.size()),
+            frame.frameStream.submittedFences.data(), VK_TRUE, UINT64_MAX);
+        if (result != VK_SUCCESS)
+        {
+            R_ERROR("Vulkan", "Failed to wait before resetting frame resources (VkResult %d).", result);
+            return;
+        }
+    }
+
     frame.reset(device);
+    m_currentFrameIndex = frameIndex;
 
     if (frameDescription.swapchain)
     {
-        VulkanSwapchain* swapchain = dynamic_cast<VulkanSwapchain*>(frameDescription.swapchain);
-        swapchain->aquireNextFrameIndex(frame.frameSemaphore);
+        VulkanSwapchain* swapchain = static_cast<VulkanSwapchain*>(frameDescription.swapchain);
+        VkResult result = swapchain->acquireNextFrameIndex(frame.frameSemaphore);
+        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+        {
+            R_ERROR("Vulkan", "Failed to acquire swapchain image (VkResult %d).", result);
+            return;
+        }
         m_swapchainRef = swapchain;
     }
+    m_frameReady = true;
 }
 
 void CommandPoolContext::reset(VkDevice device)
@@ -64,6 +103,12 @@ void ThreadContext::reset(VkDevice device)
 
 void Frame::reset(VkDevice device)
 {
+    for (VkFence fence : frameStream.fences)
+        vkDestroyFence(device, fence, nullptr);
+    frameStream.fences.clear();
+    frameStream.submittedFences.clear();
+    frameStream.processed = false;
+    frameStream.awaitingProcessing = false;
     frameStream.baseAddress = frameMemory.get_base_address();
     frameStream.sizeBytes   = 0;
 
@@ -79,19 +124,31 @@ void Frame::reset(VkDevice device)
 
 FrameHandle VulkanFrameProcess::endFrame()
 {
+    if (!m_frameReady)
+    {
+        R_ERROR("Vulkan", "Cannot end a frame that was not started successfully.");
+        return 0;
+    }
     uint frameIndex = currentFrameIndex();
     Frame& frame = m_frames[frameIndex];
 
-    fillWaitSemaphores(frame, CommandQueueType_Graphics, nullptr, 0);
-
     if (m_swapchainRef)
     {
+        if (!ensureGraphicsSubmission(frame))
+        {
+            m_device->invalidateSubmissionState();
+            m_frameReady = false;
+            m_swapchainRef = nullptr;
+            return 0;
+        }
+        fillWaitSemaphores(frame, CommandQueueType_Graphics, nullptr, 0);
         fillSignalSemaphores(frame, CommandQueueType_Graphics, nullptr, 0);
-
         fillPresent(frame, m_swapchainRef);
     }
+    m_frameReady = false;
 
     FrameHandle handle = reinterpret_cast<FrameHandle>(&frame.frameStream);
+    frame.frameStream.awaitingProcessing = true;
 
     // Reset the swapchain link.
     m_swapchainRef = nullptr;
@@ -102,26 +159,76 @@ FrameHandle VulkanFrameProcess::endFrame()
     return handle;
 }
 
+bool VulkanFrameProcess::ownsFrame(FrameHandle handle) const
+{
+    for (const Frame& frame : m_frames)
+        if (reinterpret_cast<FrameHandle>(&frame.frameStream) == handle)
+            return true;
+    return false;
+}
+
+bool VulkanFrameProcess::hasUnprocessedFrames() const
+{
+    if (m_frameReady)
+        return true;
+    for (const Frame& frame : m_frames)
+        if (frame.frameStream.awaitingProcessing)
+            return true;
+    return false;
+}
+
+bool VulkanFrameProcess::ensureGraphicsSubmission(Frame& frame)
+{
+    const uint packetSize = sizeof(SubmitType) + sizeof(uint) * 3 + sizeof(CommandQueueType) + sizeof(UPtr) + sizeof(VkFence) * kNumMaxSignalFences;
+    UPtr address = frame.frameStream.baseAddress;
+    const UPtr end = address + frame.frameStream.sizeBytes;
+    for (; address < end; address += packetSize)
+    {
+        const auto queue = *reinterpret_cast<CommandQueueType*>(address + sizeof(SubmitType) + sizeof(uint) * 3);
+        if (queue == CommandQueueType_Graphics)
+            return true;
+    }
+
+    if (!m_emptyFrameList)
+    {
+        m_emptyFrameArena.reset(new memory_arena(R_KB(16)));
+        m_emptyFrameList.reset(new CommandList(*m_emptyFrameArena, R_KB(4), R_KB(4)));
+    }
+    else
+    {
+        m_emptyFrameList->reset();
+    }
+    m_emptyFrameList->begin();
+    Resource* image = m_swapchainRef->currentBackbuffer();
+    m_emptyFrameList->transition(image, ResourceState_Present);
+    m_emptyFrameList->end();
+    CommandList* lists[] = { m_emptyFrameList.get() };
+    if (submitCommandLists(CommandQueueType_Graphics, lists, 1) != RecluseResult_Ok)
+    {
+        R_ERROR("Vulkan", "Failed to encode the empty swapchain frame.");
+        return false;
+    }
+    return true;
+}
+
 void VulkanFrameProcess::fillWaitSemaphores(Frame& frame, CommandQueueType type, VkSemaphore* semaphores, uint numSemaphores)
 {
     UPtr addr = frame.frameStream.baseAddress;
     const UPtr endAddr = addr + frame.frameStream.sizeBytes;
-    if (addr < endAddr)
+    const uint sizeBytes = sizeof(SubmitType) + sizeof(uint) * 3 + sizeof(CommandQueueType) + sizeof(UPtr) + sizeof(VkFence) * kNumMaxSignalFences;
+    for (; addr < endAddr; addr += sizeBytes)
     {
-        // TODO: We should definitely make structures for these, as the pointer logic is atrocious.
-        SequentialBufferReader reader(addr);
-        VkFence* fence  = reader.consume<VkFence>(1, sizeof(SubmitType) + sizeof(uint) * 3 + sizeof(CommandQueueType) + sizeof(UPtr));;
-        *fence          = frame.fence;
-
-        if (m_swapchainRef)
+        const auto queue = *reinterpret_cast<CommandQueueType*>(addr + sizeof(SubmitType) + sizeof(uint) * 3);
+        if (queue == type)
         {
             uint* waitSemaphoreCount        = reinterpret_cast<uint*>(addr + sizeof(SubmitType) + sizeof(uint));
             const uint commandBufferCount   = *reinterpret_cast<uint*>(addr + sizeof(SubmitType));
             UPtr data                       = *reinterpret_cast<UPtr*>(addr + sizeof(SubmitType) + sizeof(uint) * 3 + sizeof(CommandQueueType));
             VkSemaphore* waitSemaphorePtr   = reinterpret_cast<VkSemaphore*>(data + sizeof(VkCommandBuffer) * commandBufferCount + 
-                                                sizeof(VkPipelineStageFlags) * commandBufferCount);
+                                                sizeof(VkPipelineStageFlags) * std::max(1u, commandBufferCount));
             waitSemaphorePtr[*waitSemaphoreCount] = frame.frameSemaphore;
             *waitSemaphoreCount             += 1;
+            break;
         }
     }
 }
@@ -130,23 +237,25 @@ void VulkanFrameProcess::fillSignalSemaphores(Frame& frame, CommandQueueType typ
 {
     UPtr addr = frame.frameStream.baseAddress;
     const UPtr endAddr = addr + frame.frameStream.sizeBytes;
-    if (frame.frameStream.sizeBytes != 0)
+    const uint sizeBytes = sizeof(SubmitType) + sizeof(uint) * 3 + sizeof(CommandQueueType) + sizeof(UPtr) + sizeof(VkFence) * kNumMaxSignalFences;
+    UPtr lastGraphics = 0;
+    for (; addr < endAddr; addr += sizeBytes)
     {
-        while (addr < endAddr)
-        {
-            const uint sizeBytes = sizeof(SubmitType) + sizeof(uint) * 3 + sizeof(CommandQueueType) + sizeof(UPtr) + sizeof(VkFence) * kNumMaxSignalFences;
-            if ((addr + sizeBytes) >= endAddr)
-                break;
-            addr += sizeBytes;
-        }
+        const auto queue = *reinterpret_cast<CommandQueueType*>(addr + sizeof(SubmitType) + sizeof(uint) * 3);
+        if (queue == type)
+            lastGraphics = addr;
+    }
+    if (lastGraphics)
+    {
+        addr = lastGraphics;
         uint* numSignalSemaphores           = reinterpret_cast<uint*>(addr + sizeof(SubmitType) + sizeof(uint) * 2);
         const uint commandBufferCount       = *reinterpret_cast<uint*>(addr + sizeof(SubmitType));
         // TODO: We should definitely make structures for these, as the pointer logic is atrocious.
         UPtr data                           = *reinterpret_cast<UPtr*>(addr + sizeof(SubmitType) + sizeof(uint) * 3 + sizeof(CommandQueueType));
         VkSemaphore* waitSemaphorePtr       = reinterpret_cast<VkSemaphore*>(data + sizeof(VkCommandBuffer) * commandBufferCount + 
-                                                sizeof(VkPipelineStageFlags) * commandBufferCount);
+                                                sizeof(VkPipelineStageFlags) * std::max(1u, commandBufferCount));
         VkSemaphore* signalSemaphorePtr     = reinterpret_cast<VkSemaphore*>(data + sizeof(VkCommandBuffer) * commandBufferCount + 
-                                                sizeof(VkPipelineStageFlags) * commandBufferCount + sizeof(VkSemaphore) * kNumMaxWaitSemaphores);
+                                                sizeof(VkPipelineStageFlags) * std::max(1u, commandBufferCount) + sizeof(VkSemaphore) * kNumMaxWaitSemaphores);
         signalSemaphorePtr[*numSignalSemaphores] = m_swapchainRef->currentSignalSemaphore();
         *numSignalSemaphores                += 1;
     }
@@ -180,6 +289,30 @@ void VulkanFrameProcess::fillPresent(Frame& frame, VulkanSwapchain* swapchain)
 
 ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, CommandList** lists, uint numLists)
 {
+    if (m_device->submissionFailed())
+    {
+        R_ERROR("Vulkan", "Cannot encode command lists after an unrecoverable frame submission failure.");
+        return RecluseResult_Failed;
+    }
+    if (!m_frameReady)
+    {
+        R_ERROR("Vulkan", "Cannot submit command lists outside an active frame.");
+        return RecluseResult_Failed;
+    }
+    if (!m_device->queryQueue(type) || queryFamilyIndex(type) == VulkanDevice::QueueProperties::kBadIndex)
+    {
+        R_ERROR("Vulkan", "Requested command queue is invalid or unavailable.");
+        return RecluseResult_InvalidArgs;
+    }
+    for (uint i = 0; i < numLists; ++i)
+    {
+        if (lists[i]->getStatus() != CommandListStatus_Ready ||
+            lists[i]->getPrimaryChunk().type != CommandType_Primary)
+        {
+            R_ERROR("Vulkan", "Only closed primary command lists can be submitted.");
+            return RecluseResult_InvalidArgs;
+        }
+    }
     if (numLists == 0) return RecluseResult_Ok;
 
     Frame& frame = m_frames[currentFrameIndex()];
@@ -210,6 +343,7 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
 
     PacketBuilder dataPacket(frame.scratch.allocate(scratchSizeBytes));
     UPtr startDataAddress = dataPacket.raw();
+    std::atomic<bool> encodingFailed(false);
 
     auto func = [&] (Frame& frame, uint familyIndex, VkCommandBuffer* commandbufferOut, CommandStreamChunk chunk) -> void {
         ThreadContext& threadContext = frame.threadContexts[getCurrentThreadId()];
@@ -220,36 +354,41 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
         VulkanCommandListEncoder encoder(device);
         StateTracker tracker = { frame.globalContext, cmdBuffer, commandPoolContext, 
             threadContext.descriptorPoolContext,
-            m_device->getPipelineSystem(), m_device->getLayoutSystem() };
-        encoder(chunk, tracker);
+            m_device->getPipelineSystem(), m_device->getLayoutSystem(), *m_device };
+        if (!cmdBuffer || encoder(chunk, tracker) != VK_SUCCESS)
+            encodingFailed.store(true);
 
         if (commandbufferOut)
             *commandbufferOut = cmdBuffer;
 
         if (chunk.type == CommandType_Bundle)
         {                
-            // If it is a bundle, we need to store the command buffer in the frame's secondary command buffer map.
             ScopedLock _lock(frame.globalContext.secondaryCommandBufferMutex);
-            auto it = frame.globalContext.secondaryCommandBufferMap.find(chunk.id);
-            if (it == frame.globalContext.secondaryCommandBufferMap.end())
-            {
-                frame.globalContext.secondaryCommandBufferMap[chunk.id] = cmdBuffer;
-            }
+            frame.globalContext.secondaryCommandBufferMap[chunk.id] = cmdBuffer;
         }  
     };
 
+    frame.globalContext.secondaryCommandBufferMap.clear();
     for (uint i = 0; i < numLists ; ++i)
     {
         const CommandStreamChunk* chunks    = lists[i]->getChunks();
         const uint numChunks                = lists[i]->getNumChunks();
 
-        // Submit each bundle chunk to the thread pool for encoding. This should be submitted first, as the primary command list
-        // will be recording after all bundles are encoded.
         for (uint chunkIndex = 0; chunkIndex < numChunks; ++chunkIndex)
         {
             m_workerPool.submitTask(func, std::ref(frame), queryFamilyIndex(type), nullptr, chunks[chunkIndex]);
         }
+    }
 
+    m_workerPool.waitIdle();
+    if (encodingFailed.load())
+    {
+        R_ERROR("Vulkan", "Bundle encoding failed.");
+        return RecluseResult_Failed;
+    }
+
+    for (uint i = 0; i < numLists; ++i)
+    {
         VkCommandBuffer* out = dataPacket.write<VkCommandBuffer>(nullptr);
         m_workerPool.submitTask(func, std::ref(frame), queryFamilyIndex(type), out, lists[i]->getPrimaryChunk());
     }
@@ -261,6 +400,23 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
             dataPacket.write<VkPipelineStageFlags>(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     }
 
+    m_workerPool.waitIdle();
+    if (encodingFailed.load())
+    {
+        R_ERROR("Vulkan", "Command list encoding failed.");
+        return RecluseResult_Failed;
+    }
+
+    VkFenceCreateInfo fenceInfo = {};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence submitFence = VK_NULL_HANDLE;
+    VkResult fenceResult = vkCreateFence(m_device->get(), &fenceInfo, nullptr, &submitFence);
+    if (fenceResult != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to create submission fence (VkResult %d).", fenceResult);
+        return RecluseResult_Failed;
+    }
+    frame.frameStream.fences.push_back(submitFence);
     PacketBuilder packet(frame.frameMemory.allocate(submitBytes));
 
     SubmitType* submitType          = packet.write(SubmitType_CommandBuffers);
@@ -269,7 +425,7 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
     uint* submitSignalSemaphores    = packet.write(0u);
     CommandQueueType* queueType     = packet.write(type);
     UPtr* dataAddress               = packet.write<UPtr>(startDataAddress);
-    VkFence* fence                  = packet.write<VkFence>(VK_NULL_HANDLE);
+    VkFence* fence                  = packet.write<VkFence>(submitFence);
 
     frame.frameStream.sizeBytes += submitBytes;
 
@@ -278,7 +434,7 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
 
 uint VulkanFrameProcess::queryFamilyIndex(CommandQueueType type)
 {
-    uint familyIndex = 0;
+    uint familyIndex = VulkanDevice::QueueProperties::kBadIndex;
     switch (type)
     {
         case CommandQueueType_Copy:
@@ -288,8 +444,9 @@ uint VulkanFrameProcess::queryFamilyIndex(CommandQueueType type)
             familyIndex = m_queueIndices.compute.familyIndex;
             break;
         case CommandQueueType_Graphics:
-        default:
             familyIndex = m_queueIndices.graphics.familyIndex;
+            break;
+        default:
             break;
     };
     return familyIndex;
@@ -301,14 +458,16 @@ void VulkanFrameProcess::release()
     VkDevice device = m_device->get();
 
     m_workerPool.stop();
+    VkResult waitResult = vkDeviceWaitIdle(device);
+    if (waitResult != VK_SUCCESS)
+        R_ERROR("Vulkan", "Failed to wait before releasing frame resources (VkResult %d).", waitResult);
 
     for (uint i = 0; i < m_frames.size(); ++i)
     {
         Frame& frame = m_frames[i];
     
-        if (frame.fence)
-            vkDestroyFence(device, frame.fence, nullptr);
-        frame.fence = nullptr;
+        for (VkFence fence : frame.frameStream.fences)
+            vkDestroyFence(device, fence, nullptr);
 
         if (frame.frameSemaphore)
             vkDestroySemaphore(device, frame.frameSemaphore, nullptr);
@@ -390,11 +549,6 @@ void VulkanFrameProcess::initialize()
     {
         Frame& frame = m_frames[i];
 
-        VkFenceCreateInfo fenceCi   = { };
-        fenceCi.sType               = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        fenceCi.flags               = VK_FENCE_CREATE_SIGNALED_BIT;
-        vkCreateFence(device, &fenceCi, nullptr, &frame.fence);
-
         VkSemaphoreCreateInfo semaphoreCi   = { };
         semaphoreCi.sType                   = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         vkCreateSemaphore(device, &semaphoreCi, nullptr, &frame.frameSemaphore);
@@ -412,7 +566,8 @@ ResultCode VulkanFrameProcess::waitIdle()
     m_workerPool.waitIdle();
     VkDevice device = m_device->get();
     VkResult result = vkDeviceWaitIdle(device);
-    R_ASSERT(result == VK_SUCCESS);
+    if (result != VK_SUCCESS)
+        R_ERROR("Vulkan", "Failed to wait for the device (VkResult %d).", result);
     return result == VK_SUCCESS ? RecluseResult_Ok : RecluseResult_Failed;
 }
 
@@ -431,17 +586,11 @@ VkCommandBuffer* CommandPoolContext::obtainCommandBuffers(VkDevice device, Comma
     VkCommandBuffer* result = nullptr;
     if (type == CommandType_Primary)
     {
-        if (instance == Instance_Dynamic)
-        {
-            result = primary.obtainCommandBuffers(device, numBuffers, 2);
-        } 
+        result = primary.obtainCommandBuffers(device, numBuffers, 2);
     }
     else if (type == CommandType_Bundle)
     {
-        if (instance == Instance_Dynamic)
-        {
-            result = secondary.obtainCommandBuffers(device, numBuffers, 2);
-        }
+        result = secondary.obtainCommandBuffers(device, numBuffers, 2);
     }
     return result;
 }
@@ -536,16 +685,6 @@ void ThreadContext::initialize(VkDevice device, const VulkanDevice::QueueIndices
     createPoolFn(queueIndices.compute.familyIndex);
     createPoolFn(queueIndices.copy.familyIndex);
 
-    DescriptorPool::Description description = { };
-    description.maxSets = 1000;
-    description.numUniformBuffers = 1000;
-    description.numCombinedImageSamplers = 1000;
-    description.numSampledImages = 1000;
-    description.numSamplers = 1000;
-    description.numStorageBuffers = 1000;
-    description.numStorageImages = 1000;
-    descriptorPoolContext.dynamic.push_back(DescriptorPool());
-    descriptorPoolContext.dynamic.back().initialize(device, description, DescriptorPoolType_Static);
 }
 
 void ThreadContext::release(VkDevice device)

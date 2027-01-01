@@ -17,6 +17,9 @@
 #include <vector>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
+#include <mutex>
+#include <atomic>
 
 namespace Recluse {
 namespace RenderApi {
@@ -59,6 +62,14 @@ public:
     virtual Resource*       createResource(const Resource::Description& description, 
         void* pInitialData, uint initialSizeBytes) override;
     virtual Pipeline        createPipeline(const PipelineDescription& description) override;
+    virtual DescriptorLayoutHandle createDescriptorLayout(const DescriptorTableLayout* entries, uint count) override;
+    virtual ResultCode      freeDescriptorLayout(DescriptorLayoutHandle layout) override;
+    virtual PersistentResourceTable createPersistentResourceTable(DescriptorLayoutHandle layout, const ResourceView* views, uint count) override;
+    virtual PersistentSamplerTable createPersistentSamplerTable(DescriptorLayoutHandle layout, const SamplerId* samplers, uint count) override;
+    virtual ResultCode      freePersistentResourceTable(PersistentResourceTable table) override;
+    virtual ResultCode      freePersistentSamplerTable(PersistentSamplerTable table) override;
+    virtual SamplerId       createSampler(const SamplerDescription& description) override;
+    virtual ResultCode      freeSampler(SamplerId sampler) override;
     virtual Fence           createFence() override;
 
     // Create a swapchain for presentation. Requires a created queue for this.
@@ -81,12 +92,31 @@ public:
     void                    release();
 
     VkQueue                 queryQueue(CommandQueueType queueType);
+    bool                    ownsSwapchain(const Swapchain* swapchain) const;
+    bool                    submissionFailed() const { return m_submissionFailed.load(); }
+    void                    invalidateSubmissionState() { m_submissionFailed.store(true); }
 
     VkFence                 internalCreateFence(const VkFenceCreateInfo& ci); 
     void                    internalFreeFence(VkFence fence);
 
     const PipelineSystem&             getPipelineSystem() { return m_pipelineSystem; }
     const DescriptorSetLayoutSystem&  getLayoutSystem() { return m_descriptorSetLayoutSystem; }
+    VkSampler               getSampler(SamplerId sampler) const {
+        auto it = m_samplers.find(sampler);
+        return it == m_samplers.end() ? VK_NULL_HANDLE : it->second;
+    }
+    const Descriptor*       findResourceView(ResourceView view) const;
+    bool ownsResource(Resource* resource) const { return m_resourceMap.find(resource) != m_resourceMap.end(); }
+    bool getPersistentResourceTable(PersistentResourceTable table, const PipelineLayout& layout, std::vector<ResourceView>& views) const;
+    bool getPersistentSamplerTable(PersistentSamplerTable table, const PipelineLayout& layout, std::vector<SamplerId>& samplers) const;
+    struct PersistentDescriptorAllocation {
+        DescriptorPool pool;
+        std::vector<VkDescriptorSet> sets;
+    };
+    using PersistentDescriptorKey = std::vector<U64>;
+    std::mutex& persistentDescriptorMutex() const { return m_persistentMutex; }
+    const std::vector<VkDescriptorSet>* findPersistentDescriptorSets(const PersistentDescriptorKey& key) const;
+    void storePersistentDescriptorSets(PersistentDescriptorKey key, DescriptorPool&& pool, std::vector<VkDescriptorSet>&& sets) const;
 
 private:
     VkDevice                m_device;
@@ -98,9 +128,21 @@ private:
     VkQueue                 m_graphicsQueue;
     VkQueue                 m_computeQueue;
     VkQueue                 m_copyQueue;
+    std::atomic<bool>       m_submissionFailed{false};
 
     std::map<VkSurfaceKHR, VulkanSwapchain>         m_swapchainMap;
-    std::vector<ResourceId>                         m_resourceMap;
+    std::unordered_set<Resource*>                   m_resourceMap;
+    std::unordered_map<SamplerId, VkSampler>        m_samplers;
+    std::unordered_map<U64, std::vector<DescriptorTableLayout>> m_descriptorLayouts;
+    template<typename T> struct PersistentTableData {
+        std::vector<DescriptorTableLayout> layout;
+        std::vector<T> entries;
+    };
+    std::unordered_map<U64, PersistentTableData<ResourceView>> m_persistentResources;
+    std::unordered_map<U64, PersistentTableData<SamplerId>> m_persistentSamplers;
+    mutable std::mutex m_persistentMutex;
+    mutable std::map<PersistentDescriptorKey, PersistentDescriptorAllocation> m_persistentSets;
+    void releasePersistentDescriptorSets(U64 tableId);
 
     PipelineSystem                                  m_pipelineSystem;
     DescriptorSetLayoutSystem                       m_descriptorSetLayoutSystem;

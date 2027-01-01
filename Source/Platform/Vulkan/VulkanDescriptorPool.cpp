@@ -56,6 +56,8 @@ VkResult DescriptorPool::initialize(VkDevice device, const Description& descript
     poolCi.pPoolSizes = descriptorSizes;
 
     VkResult result = vkCreateDescriptorPool(device, &poolCi, nullptr, &m_pool);
+    if (result == VK_SUCCESS)
+        m_type = type;
     return result;
 }
 
@@ -86,7 +88,7 @@ DescriptorPool& DescriptorPool::operator=(DescriptorPool&& other) noexcept
     return (*this);
 }
 
-VkResult DescriptorPool::allocate(VkDevice device, uint numSets, VkDescriptorSetLayout* layouts, VkDescriptorSet* setsOut)
+VkResult DescriptorPool::allocate(VkDevice device, uint numSets, const VkDescriptorSetLayout* layouts, VkDescriptorSet* setsOut)
 {
     R_ASSERT(m_pool != VK_NULL_HANDLE);
     if (numSets == 0) return VK_ERROR_INITIALIZATION_FAILED;
@@ -116,44 +118,52 @@ VkResult DescriptorPool::reset(VkDevice device)
     return result;
 }
 
-DescriptorSetLayout::Id DescriptorSetLayout::makeHash(const VkDescriptorSetLayoutBinding* layoutBinds, uint numBinds)
-{
-    DescriptorSetLayout::Id id = 0;
-    
-    for (uint i = 0; i < numBinds; ++i)
-    {
-        id = combineHash64(id, recluseHashFast(&layoutBinds[i], sizeof(VkDescriptorSetLayoutBinding)));
-    }
-    return id;
-}
-
 DescriptorSetLayout::Id DescriptorSetLayoutSystem::createSetLayout(VkDevice device, const VkDescriptorSetLayoutBinding* layoutBinds, uint numBinds)
 {
-    DescriptorSetLayout::Id id = DescriptorSetLayout::makeHash(layoutBinds, numBinds);
-    auto it = m_layouts.find(id);
-    if (it == m_layouts.end())
+    for (const auto& entry : m_layouts)
     {
-        VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
-        VkDescriptorSetLayoutCreateInfo info = { };
-        info.sType          = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        info.bindingCount   = numBinds;
-        info.pBindings      = layoutBinds;
-        info.pNext          = nullptr;
-        info.flags          = 0; // Update after bind if we call vkUpdateDescriptorSet after we already bound to the commandlist.
-        VkResult result = vkCreateDescriptorSetLayout(device, &info, nullptr, &setLayout);
-        if (result == VK_SUCCESS)
-            m_layouts[id] = setLayout;
-        else
-            id = 0;
+        if (entry.second.bindings.size() != numBinds)
+            continue;
+        bool equal = true;
+        for (uint i = 0; i < numBinds; ++i)
+        {
+            const auto& a = entry.second.bindings[i];
+            const auto& b = layoutBinds[i];
+            if (a.binding != b.binding || a.descriptorType != b.descriptorType ||
+                a.descriptorCount != b.descriptorCount || a.stageFlags != b.stageFlags ||
+                a.pImmutableSamplers != b.pImmutableSamplers)
+            {
+                equal = false;
+                break;
+            }
+        }
+        if (equal)
+            return entry.first;
     }
+
+    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayoutCreateInfo info = { };
+    info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    info.bindingCount = numBinds;
+    info.pBindings = layoutBinds;
+    VkResult result = vkCreateDescriptorSetLayout(device, &info, nullptr, &setLayout);
+    if (result != VK_SUCCESS)
+        return 0;
+
+    DescriptorSetLayout::Id id = m_nextId++;
+    Entry entry = {};
+    if (numBinds)
+        entry.bindings.assign(layoutBinds, layoutBinds + numBinds);
+    entry.layout = setLayout;
+    m_layouts.emplace(id, std::move(entry));
     return id;
 }
 
 ResultCode DescriptorSetLayoutSystem::release(VkDevice device)
 {
-    for (auto& it = m_layouts.begin(); it != m_layouts.end(); ++it)
+    for (auto it = m_layouts.begin(); it != m_layouts.end(); ++it)
     {
-        vkDestroyDescriptorSetLayout(device, it->second, nullptr);
+        vkDestroyDescriptorSetLayout(device, it->second.layout, nullptr);
     }
     m_layouts.clear();
     return RecluseResult_Ok;
@@ -162,7 +172,7 @@ ResultCode DescriptorSetLayoutSystem::release(VkDevice device)
 VkDescriptorSetLayout DescriptorSetLayoutSystem::get(DescriptorSetLayout::Id id) const
 {
     auto it = m_layouts.find(id);
-    return it != m_layouts.end() ? it->second : VK_NULL_HANDLE;
+    return it != m_layouts.end() ? it->second.layout : VK_NULL_HANDLE;
 }
 
 VkDescriptorType Descriptor::resolveType(DescriptorType bindType, ResourceViewDimension dimension)

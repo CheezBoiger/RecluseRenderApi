@@ -14,6 +14,8 @@ namespace Database {
 
 ResourceState   obtainResourceState(ResourceId id);
 void            setResourceState(ResourceId id, ResourceState state);
+RecluseRenderApi_PUBLIC_API uint allocateResourceId();
+RecluseRenderApi_PUBLIC_API void removeResourceState(ResourceId id);
 
 } // Database
 } // RenderApi

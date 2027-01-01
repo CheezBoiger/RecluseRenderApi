@@ -15,6 +15,7 @@
 
 #include <vulkan/vulkan.h>
 
+#define R_VULKAN_CHANNEL_NAME "Vulkan"
 #define R_VULKAN_API_VERSION(major, minor, patch) VK_MAKE_API_VERSION(0, major, minor, patch) 
 #define R_VULKAN_DEFAULT_VERSION() VK_API_VERSION_1_1
 
@@ -35,6 +36,7 @@ static VkAccessFlags getDesiredResourceStateAccessMask(ResourceState state)
 {
     switch (state)
     {
+        case ResourceState_Unknown:                 return 0;
         case ResourceState_CopyDestination:         return VK_ACCESS_TRANSFER_WRITE_BIT;
         case ResourceState_CopySource:              return VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_WRITE_BIT;
         case ResourceState_ConstantBuffer:          return VK_ACCESS_UNIFORM_READ_BIT;
@@ -64,24 +66,24 @@ static VkPipelineStageFlags getDestinationPipelineStage(VkAccessFlags access)
     if (access & VK_ACCESS_COLOR_ATTACHMENT_READ_BIT || access & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
         flags |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 
-    if (access & VK_ACCESS_INDEX_READ_BIT)
+    if (access & (VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT))
         flags |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
         
     if (access & VK_ACCESS_HOST_READ_BIT || access & VK_ACCESS_HOST_WRITE_BIT)
         flags |= VK_PIPELINE_STAGE_HOST_BIT;
 
     if (access & VK_ACCESS_SHADER_READ_BIT || access & VK_ACCESS_SHADER_WRITE_BIT)
-        flags |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+        flags |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
     if (access & VK_ACCESS_UNIFORM_READ_BIT)
-        flags |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+        flags |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
     if (access & VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT || access & VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
-        flags |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+        flags |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 
     if (access & VK_ACCESS_MEMORY_READ_BIT || access & VK_ACCESS_MEMORY_WRITE_BIT)
         flags |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    return flags;
+    return flags ? flags : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
 }
 } // Vulkan
 } // RenderApi

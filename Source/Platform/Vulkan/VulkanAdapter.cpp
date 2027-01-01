@@ -410,6 +410,10 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
 
     const Bool supportsTimelineSemaphore = findSupportDeviceExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size());
     const Bool supportsDynamicRendering = findSupportDeviceExtension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size());
+    const Bool supportsRayTracingPipeline = findSupportDeviceExtension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size());
+
+    if (description.enableRayTracing && !supportsRayTracingPipeline)
+        return nullptr;
 
     if (supportsTimelineSemaphore)
     {
@@ -425,6 +429,16 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
     if (description.enableMeshShaders)
     {
         features.add<VkPhysicalDeviceMeshShaderFeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT);
+    }
+
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR* rayTracingPipelineFeatures = nullptr;
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR* accelerationStructureFeatures = nullptr;
+    VkPhysicalDeviceBufferDeviceAddressFeatures* bufferDeviceAddressFeatures = nullptr;
+    if (supportsRayTracingPipeline)
+    {
+        rayTracingPipelineFeatures = features.add<VkPhysicalDeviceRayTracingPipelineFeaturesKHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR);
+        accelerationStructureFeatures = features.add<VkPhysicalDeviceAccelerationStructureFeaturesKHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR);
+        bufferDeviceAddressFeatures = features.add<VkPhysicalDeviceBufferDeviceAddressFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES);
     }
 
     vkGetPhysicalDeviceFeatures2(m_physicalDevice, &features());
@@ -455,6 +469,20 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
             meshShader->multiviewMeshShader = false;
             meshShader->primitiveFragmentShadingRateMeshShader = false;
         }
+    }
+
+    if (supportsRayTracingPipeline)
+    {
+        if (description.enableRayTracing &&
+            (!rayTracingPipelineFeatures->rayTracingPipeline ||
+             !accelerationStructureFeatures->accelerationStructure ||
+             !bufferDeviceAddressFeatures->bufferDeviceAddress))
+        {
+            return nullptr;
+        }
+        rayTracingPipelineFeatures->rayTracingPipeline = description.enableRayTracing;
+        accelerationStructureFeatures->accelerationStructure = description.enableRayTracing;
+        bufferDeviceAddressFeatures->bufferDeviceAddress = description.enableRayTracing;
     }
 
     VkDeviceCreateInfo deviceCi         = { };

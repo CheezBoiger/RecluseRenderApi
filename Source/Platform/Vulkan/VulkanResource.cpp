@@ -2,15 +2,14 @@
 #include "VulkanResource.hpp"
 #include <Recluse/Threading/Threading.hpp>
 #include <Recluse/Serialization/Hasher.hpp>
+#include <Recluse/Messaging.hpp>
+#include <Shared/ResourceState.hpp>
 
 #include <utility>
 
 namespace Recluse {
 namespace RenderApi {
 namespace Vulkan {
-
-static MutexGuard resourceCounterMutex = { };
-static uint kResourceCounter = 0;
 
 VkMemoryRequirements VulkanResource::queryBufferMemoryRequirements(VkDevice device, VkBuffer buffer)
 {
@@ -57,31 +56,137 @@ VkMemoryRequirements2 VulkanResource::queryDeviceImageMemoryRequirements(VkDevic
 
 VulkanResource::~VulkanResource()
 {
+    if (m_type != None)
+        Database::removeResourceState(getId());
+    releaseOwned();
+}
+
+void VulkanResource::releaseOwned()
+{
+    if (m_mappedBase)
+        vkUnmapMemory(m_device, m_ownedMemory);
     for (const auto& it : m_views)
     {
-        if (it.second.resource->isImage())
+        if (isImage())
         {
             VkImageView view = it.second.getAs<VkImageView>();
             vkDestroyImageView(m_device, view, nullptr);
         }
     }
     m_views.clear();
+    m_constantBufferViews.clear();
+    if (m_ownedMemory)
+    {
+        if (isBuffer())
+            vkDestroyBuffer(m_device, getAs<VkBuffer>(), nullptr);
+        else if (isImage())
+            vkDestroyImage(m_device, getAs<VkImage>(), nullptr);
+        vkFreeMemory(m_device, m_ownedMemory, nullptr);
+    }
+    m_ownedMemory = VK_NULL_HANDLE;
+    m_mappedBase = nullptr;
+    m_mappedPointer = nullptr;
 }
 
 void* VulkanResource::map(const MapRange& range)
 {
-    return nullptr;
+    if (!isBuffer() || !m_hostVisible || !m_ownedMemory || m_mappedBase ||
+        range.offset > m_description.width ||
+        range.sizeBytes == 0 || range.sizeBytes > m_description.width - range.offset)
+    {
+        R_ERROR("Vulkan", "Invalid resource mapping request.");
+        return nullptr;
+    }
+    VkResult result = vkMapMemory(m_device, m_ownedMemory, 0, VK_WHOLE_SIZE, 0, &m_mappedBase);
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to map resource memory (VkResult %d).", result);
+        m_mappedBase = nullptr;
+        return nullptr;
+    }
+    m_mappedPointer = static_cast<char*>(m_mappedBase) + range.offset;
+    return m_mappedPointer;
 }
 
 ResultCode VulkanResource::unmap(const void* ptr, const MapRange& range)
 {
-    return RecluseResult_NoImpl;
+    if (!m_mappedBase || ptr != m_mappedPointer)
+    {
+        R_ERROR("Vulkan", "Invalid resource unmap request.");
+        return RecluseResult_InvalidArgs;
+    }
+    vkUnmapMemory(m_device, m_ownedMemory);
+    m_mappedBase = nullptr;
+    m_mappedPointer = nullptr;
+    return RecluseResult_Ok;
 }
 
 ResourceView VulkanResource::asView(const ResourceViewDescription& description)
 {
     R_ASSERT_FORMAT(description.type != ResourceViewType_ConstantBuffer, "Use asCbv() to create a constant buffer view.");
-    ViewId id = recluseHash32(&description, sizeof(const ResourceViewDescription));
+    if (description.type != ResourceViewType_ShaderResource &&
+        description.type != ResourceViewType_UnorderedAccess &&
+        description.type != ResourceViewType_RenderTarget &&
+        description.type != ResourceViewType_DepthStencil)
+    {
+        R_ERROR("Vulkan", "Invalid resource view type.");
+        return 0;
+    }
+    if (isBuffer())
+    {
+        const uint elementSize = getElementSizeBytes(getVulkanFormat(description.format));
+        const U64 offset = U64(description.buffer.offsetElements) * elementSize;
+        const U64 size = U64(description.buffer.numElements) * elementSize;
+        if (description.dimension != ResourceViewDimension_Buffer ||
+            getVulkanFormat(description.format) == VK_FORMAT_UNDEFINED || !size ||
+            offset > m_description.width || size > m_description.width - offset ||
+            (description.type != ResourceViewType_ShaderResource &&
+             description.type != ResourceViewType_UnorderedAccess) ||
+            (description.type == ResourceViewType_ShaderResource &&
+             !(m_description.usage & ResourceUsage_ShaderResource)) ||
+            (description.type == ResourceViewType_UnorderedAccess &&
+             !(m_description.usage & ResourceUsage_UnorderedAccess)))
+        {
+            R_ERROR("Vulkan", "Invalid buffer view.");
+            return 0;
+        }
+    }
+    else if (isImage() && m_ownedMemory)
+    {
+        const ResourceUsageFlags requiredUsage =
+            description.type == ResourceViewType_ShaderResource ? ResourceUsage_ShaderResource :
+            description.type == ResourceViewType_UnorderedAccess ? ResourceUsage_UnorderedAccess :
+            description.type == ResourceViewType_RenderTarget ? ResourceUsage_RenderTarget :
+            ResourceUsage_DepthStencil;
+        if (!(m_description.usage & requiredUsage) || description.format != m_description.format ||
+            (description.dimension != ResourceViewDimension_2D &&
+             description.dimension != ResourceViewDimension_2DArray) ||
+            description.texture.baseMipLevel != 0 || description.texture.mipLevelCount != 1 ||
+            !description.texture.arrayLayerCount ||
+            description.texture.baseArrayLayer >= m_description.depthOrArraySize ||
+            description.texture.arrayLayerCount > m_description.depthOrArraySize - description.texture.baseArrayLayer ||
+            (description.dimension == ResourceViewDimension_2D && description.texture.arrayLayerCount != 1))
+        {
+            R_ERROR("Vulkan", "Invalid image view.");
+            return 0;
+        }
+    }
+    std::array<U32, 7> id = {};
+    id[0] = description.type;
+    id[1] = description.dimension;
+    id[2] = description.format;
+    if (isBuffer())
+    {
+        id[3] = description.buffer.offsetElements;
+        id[4] = description.buffer.numElements;
+    }
+    else
+    {
+        id[3] = description.texture.baseMipLevel;
+        id[4] = description.texture.mipLevelCount;
+        id[5] = description.texture.baseArrayLayer;
+        id[6] = description.texture.arrayLayerCount;
+    }
     auto it = m_views.find(id);
 
     if (it == m_views.end())
@@ -105,10 +210,16 @@ ResourceView VulkanResource::asView(const ResourceViewDescription& description)
             viewCi.subresourceRange.baseArrayLayer = description.texture.baseArrayLayer;
             viewCi.subresourceRange.layerCount = description.texture.arrayLayerCount;
             VkImageView view = VK_NULL_HANDLE;
-            vkCreateImageView(m_device, &viewCi, nullptr, &view);
+            VkResult result = vkCreateImageView(m_device, &viewCi, nullptr, &view);
+            if (result != VK_SUCCESS)
+            {
+                R_ERROR("Vulkan", "Failed to create image view (VkResult %d).", result);
+                return 0;
+            }
             
             Descriptor descriptor = { };
             descriptor.viewType = description.type;
+            descriptor.dimension = description.dimension;
             descriptor.handle = reinterpret_cast<Descriptor::ViewHandle>(view);
             descriptor.format = description.format;
             descriptor.resource = this;
@@ -126,6 +237,7 @@ ResourceView VulkanResource::asView(const ResourceViewDescription& description)
 
             Descriptor descriptor = { };
             descriptor.viewType = description.type;
+            descriptor.dimension = description.dimension;
             *(BufferView*)(&descriptor.handle) = view;
             descriptor.format = description.format;
             descriptor.resource = this;
@@ -139,10 +251,15 @@ ResourceView VulkanResource::asView(const ResourceViewDescription& description)
 
 ResourceView VulkanResource::asCbv(uint offsetBytes, uint sizeBytes)
 {
-    R_ASSERT(isBuffer());
-    ViewId id = combineHash32(recluseHash32(&offsetBytes, sizeof(uint)), recluseHash32(&sizeBytes, sizeof(uint)));
-    auto it = m_views.find(id);
-    if (it == m_views.end())
+    if (!isBuffer() || !(m_description.usage & ResourceUsage_ConstantBuffer) ||
+        !sizeBytes || offsetBytes > m_description.width || sizeBytes > m_description.width - offsetBytes)
+    {
+        R_ERROR("Vulkan", "Invalid constant buffer view.");
+        return 0;
+    }
+    const auto id = std::make_pair(offsetBytes, sizeBytes);
+    auto it = m_constantBufferViews.find(id);
+    if (it == m_constantBufferViews.end())
     {
         if (isBuffer())
         {
@@ -152,11 +269,12 @@ ResourceView VulkanResource::asCbv(uint offsetBytes, uint sizeBytes)
 
             Descriptor descriptor = { };
             descriptor.viewType = ResourceViewType_ConstantBuffer;
+            descriptor.dimension = ResourceViewDimension_Buffer;
             *(BufferView*)(&descriptor.handle) = view;
             descriptor.format = getDefaultFormat();
             descriptor.resource = this;
-            m_views.insert(std::make_pair(id, descriptor));
-            it = m_views.find(id);  
+            m_constantBufferViews.insert(std::make_pair(id, descriptor));
+            it = m_constantBufferViews.find(id);
         }
     }
     return reinterpret_cast<ResourceView>(&it->second);
@@ -165,6 +283,17 @@ ResourceView VulkanResource::asCbv(uint offsetBytes, uint sizeBytes)
 ResourceView VulkanResource::defaultView()
 {
     return 0;
+}
+
+const Descriptor* VulkanResource::findView(ResourceView view) const
+{
+    for (const auto& entry : m_views)
+        if (reinterpret_cast<ResourceView>(&entry.second) == view)
+            return &entry.second;
+    for (const auto& entry : m_constantBufferViews)
+        if (reinterpret_cast<ResourceView>(&entry.second) == view)
+            return &entry.second;
+    return nullptr;
 }
 
 ResourceState VulkanResource::getInitialResourceState() const
@@ -179,8 +308,7 @@ const Resource::Description& VulkanResource::getDescription() const
 
 uint VulkanResource::makeResourceId()
 {
-    ScopedLock _(resourceCounterMutex);
-    return kNumFirstReservedIdentifers + kResourceCounter++;
+    return Database::allocateResourceId();
 }
 
     VulkanResource::VulkanResource(VulkanResource&& other) noexcept
@@ -192,7 +320,19 @@ uint VulkanResource::makeResourceId()
         , m_description(other.m_description)
         , m_handle(other.m_handle)
         , m_views(std::move(other.m_views))
+        , m_constantBufferViews(std::move(other.m_constantBufferViews))
+        , m_ownedMemory(other.m_ownedMemory)
+        , m_hostVisible(other.m_hostVisible)
+        , m_mappedBase(other.m_mappedBase)
+        , m_mappedPointer(other.m_mappedPointer)
     {
+        for (auto& view : m_views)
+            view.second.resource = this;
+        for (auto& view : m_constantBufferViews)
+            view.second.resource = this;
+        other.m_ownedMemory = VK_NULL_HANDLE;
+        other.m_mappedBase = nullptr;
+        other.m_mappedPointer = nullptr;
         other.m_device = VK_NULL_HANDLE;
         other.m_type = None;
         other.m_initialResourceState = ResourceState_Unknown;
@@ -205,6 +345,10 @@ uint VulkanResource::makeResourceId()
     {
         if (this != &other)
         {
+            if (m_type != None)
+                Database::removeResourceState(getId());
+            releaseOwned();
+            Resource::operator=(other);
             m_device = other.m_device;
             m_type = other.m_type;
             m_initialResourceState = other.m_initialResourceState;
@@ -212,6 +356,18 @@ uint VulkanResource::makeResourceId()
             m_description = other.m_description;
             m_handle = other.m_handle;
             m_views = std::move(other.m_views);
+            m_constantBufferViews = std::move(other.m_constantBufferViews);
+            m_ownedMemory = other.m_ownedMemory;
+            m_hostVisible = other.m_hostVisible;
+            m_mappedBase = other.m_mappedBase;
+            m_mappedPointer = other.m_mappedPointer;
+            for (auto& view : m_views)
+                view.second.resource = this;
+            for (auto& view : m_constantBufferViews)
+                view.second.resource = this;
+            other.m_ownedMemory = VK_NULL_HANDLE;
+            other.m_mappedBase = nullptr;
+            other.m_mappedPointer = nullptr;
             other.m_device = VK_NULL_HANDLE;
             other.m_type = None;
             other.m_initialResourceState = ResourceState_Unknown;

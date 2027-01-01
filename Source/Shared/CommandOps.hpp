@@ -47,6 +47,13 @@ enum CommandOpcode : u16
     CommandOpcode_DispatchIndirect,
     CommandOpcode_DispatchMeshIndirect,
 
+    CommandOpcode_SetViewport,
+    CommandOpcode_SetScissor,
+    CommandOpcode_BindPersistentResourceTable,
+    CommandOpcode_BindPersistentSamplerTable,
+    CommandOpcode_BindVertexBuffer,
+    CommandOpcode_BindIndexBuffer,
+
     CommandOpcode_Count,
 };
 
@@ -105,6 +112,30 @@ struct BindPipelineCommand
     PipelineId      pipeline;
 };
 
+struct BindVertexBufferCommand
+{
+    Resource* buffer;
+    U64 offsetBytes;
+    U32 binding;
+};
+
+struct BindIndexBufferCommand
+{
+    Resource* buffer;
+    U64 offsetBytes;
+    IndexType type;
+};
+
+struct SetViewportCommand
+{
+    Viewport        viewport;
+};
+
+struct SetScissorCommand
+{
+    Rect            scissor;
+};
+
 struct BeginBundleCommand
 {
     // For inheriting bundles, we need to know if the command list is a bundle or not. 
@@ -121,7 +152,7 @@ struct DrawIndexedInstancedCommand
     U32             startIndex;
     U32             instanceCount;
     U32             startInstance;
-    uint            baseVertex;
+    I32             baseVertex;
 };
 
 struct DrawInstancedCommand
@@ -151,6 +182,11 @@ struct BindSamplerTableCommand
     UPtr            samplerTablePtr;
     uint            sizeBytes;
     Instance        instance;
+};
+
+struct BindPersistentTableCommand
+{
+    U64 handle;
 };
 
 struct BindRenderTargetsHeader

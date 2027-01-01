@@ -45,8 +45,9 @@ public:
     // Begins a frame to process.
     virtual void                            beginFrame(const FrameDescription& frameDescription) = 0;
 
-    // Ends a frame, and produces a handle output that is ready to be processed. Intended to be executed in the 
-    // device queue.
+    // Ends a frame and returns a handle for Device::processFrame. Process
+    // handles in recording order before reusing a frame slot or freeing this
+    // process. A handle becomes invalid when its frame slot is recycled.
     virtual FrameHandle                     endFrame() = 0;
 
     // Waits for any fences in the process.
@@ -81,19 +82,43 @@ public:
     virtual ~Device() { }
 
     virtual FrameProcess*   createFrameProcess(const FrameProcess::Description& description = { }) = 0;
+    // Vulkan supports buffers and single-mip 2D textures. Initial data currently
+    // requires a host-visible buffer; texture uploads are not yet implemented.
     virtual Resource*       createResource(const Resource::Description& description, void* pInitialData = nullptr, uint initialSizeBytes = 0) = 0;
     virtual Pipeline        createPipeline(const PipelineDescription& description) = 0;
+
+    // Entries are copied. The handle can be freed after pipeline creation.
+    virtual DescriptorLayoutHandle createDescriptorLayout(const DescriptorTableLayout* entries, uint count) = 0;
+    virtual ResultCode      freeDescriptorLayout(DescriptorLayoutHandle layout) = 0;
+
+    // Immutable device-owned snapshots. Their complete layout must match the
+    // pipeline. Keep each table alive until all referencing command lists have
+    // been encoded and submitted; freeing a table waits for GPU completion.
+    // Referenced resources and samplers cannot be freed while the table exists.
+    // Vulkan does not permit swapchain views in persistent tables. Externally
+    // synchronize table creation and destruction with encoding and submission.
+    virtual PersistentResourceTable createPersistentResourceTable(DescriptorLayoutHandle layout, const ResourceView* views, uint count) = 0;
+    virtual PersistentSamplerTable createPersistentSamplerTable(DescriptorLayoutHandle layout, const SamplerId* samplers, uint count) = 0;
+    virtual ResultCode      freePersistentResourceTable(PersistentResourceTable table) = 0;
+    virtual ResultCode      freePersistentSamplerTable(PersistentSamplerTable table) = 0;
+
+    // Zero is an invalid sampler. Keep it alive until command encoding and GPU use finish.
+    virtual SamplerId       createSampler(const SamplerDescription& description) = 0;
+    virtual ResultCode      freeSampler(SamplerId sampler) = 0;
 
     virtual Fence           createFence() = 0;
 
     // Create a swapchain for presentation. Requires a created queue for this.
     virtual Swapchain*      createSwapchain(const Swapchain::Description& description) = 0;
 
+    // Keep a swapchain alive until all frames referring to it are submitted.
     virtual ResultCode      freeSwapchain(Swapchain* swapchain) = 0;
+    // The caller must wait until encoding and GPU use of the pipeline finish.
     virtual ResultCode      freePipeline(Pipeline pipeline) = 0;
 
     virtual ResultCode      freeFrameProcess(FrameProcess* frameProcess) = 0;
     virtual ResultCode      freeFence(Fence fence) = 0;
+    // The caller must wait for CPU-side command encoding to finish before freeing.
     virtual ResultCode      freeResource(Resource* resource) = 0;
     
     virtual ResultCode      processFrame(FrameHandle frame) = 0;

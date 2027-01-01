@@ -19,6 +19,7 @@ typedef struct Descriptor
     static_assert(sizeof(ViewHandle) <= sizeof(ResourceView), "ViewHandle should be same size as ResourceView");
 
     ResourceViewType viewType;
+    ResourceViewDimension dimension;
     ResourceFormat format;
     ViewHandle handle;
     VulkanResource* resource;
@@ -76,7 +77,7 @@ public:
     VkResult reset(VkDevice device);
     VkResult free(VkDevice device, uint numSets, VkDescriptorSet* sets);
 
-    VkResult allocate(VkDevice device, uint numSets, VkDescriptorSetLayout* layoutIn, VkDescriptorSet* setsOut);
+    VkResult allocate(VkDevice device, uint numSets, const VkDescriptorSetLayout* layoutIn, VkDescriptorSet* setsOut);
     
 private:
     VkDescriptorPool m_pool;
@@ -87,13 +88,15 @@ class DescriptorSetLayout
 {
 public:
     typedef Hash64 Id;
-    static DescriptorSetLayout::Id makeHash(const VkDescriptorSetLayoutBinding* layoutBinds, uint numBinds);
 
     struct Bind 
     {
-        u16 type;
-        u16 binding;
-        u16 descriptorCount;
+        DescriptorType type;
+        ResourceViewDimension dimension;
+        uint space;
+        uint binding;
+        uint descriptorCount;
+        uint tableOffset;
     };
 };
 
@@ -106,7 +109,13 @@ public:
     VkDescriptorSetLayout   get(DescriptorSetLayout::Id id) const;
 
 private:
-    std::unordered_map<DescriptorSetLayout::Id, VkDescriptorSetLayout> m_layouts;
+    struct Entry
+    {
+        std::vector<VkDescriptorSetLayoutBinding> bindings;
+        VkDescriptorSetLayout layout;
+    };
+    std::unordered_map<DescriptorSetLayout::Id, Entry> m_layouts;
+    DescriptorSetLayout::Id m_nextId = 1;
 };
 } // Vulkan
 } // RenderApi

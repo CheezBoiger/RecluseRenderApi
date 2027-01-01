@@ -10,12 +10,140 @@
 #include <list>
 #include <map>
 #include <tuple>
+#include <atomic>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
 
 namespace Recluse {
 namespace RenderApi {
 namespace Vulkan {
 
 std::map<VulkanDevice*, std::list<VulkanFrameProcess*>> g_frameProcessMap;
+
+namespace
+{
+std::atomic<U64> nextDescriptorLayoutId{1};
+std::atomic<SamplerId> nextSamplerId{1};
+std::atomic<U64> nextPersistentTableId{1};
+
+bool matchesTableLayout(const std::vector<DescriptorTableLayout>& entries, const PipelineLayout& layout)
+{
+    if (entries.size() != layout.numBinds())
+        return false;
+    std::map<uint, uint> offsets;
+    uint resourceOffset = 0;
+    uint samplerOffset = 0;
+    for (uint i = 0; i < entries.size(); ++i)
+    {
+        const auto& entry = entries[i];
+        const auto bind = layout.getBind(i);
+        uint& tableOffset = entry.type == DescriptorType_Sampler ? samplerOffset : resourceOffset;
+        const uint binding = offsets[entry.space] + entry.offset;
+        if (bind.type != entry.type || bind.dimension != entry.dimension || bind.space != entry.space ||
+            bind.binding != binding || bind.descriptorCount != entry.numDescriptors || bind.tableOffset != tableOffset)
+            return false;
+        offsets[entry.space] = binding + entry.numDescriptors;
+        tableOffset += entry.numDescriptors;
+    }
+    return true;
+}
+
+bool buildDescriptorBindings(const DescriptorTableLayout* entries, size_t count,
+    const VkPhysicalDeviceLimits& limits, std::vector<std::vector<VkDescriptorSetLayoutBinding>>& sets)
+{
+    if (count && !entries)
+        return false;
+    std::map<uint, U64> offsets;
+    U64 resourceCount = 0;
+    U64 samplerCount = 0;
+    U64 uniformBuffers = 0;
+    U64 storageBuffers = 0;
+    U64 sampledImages = 0;
+    U64 storageImages = 0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const DescriptorTableLayout& entry = entries[i];
+        if (entry.space >= limits.maxBoundDescriptorSets || entry.numDescriptors == 0)
+            return false;
+
+        const bool image = entry.dimension >= ResourceViewDimension_1D &&
+            entry.dimension <= ResourceViewDimension_CubeArray;
+        const bool buffer = entry.dimension == ResourceViewDimension_Buffer;
+        switch (entry.type)
+        {
+            case DescriptorType_ConstantBuffer:
+                if (!buffer) return false;
+                break;
+            case DescriptorType_ShaderResource:
+            case DescriptorType_UnorderedAccess:
+                if (!buffer && !image) return false;
+                break;
+            case DescriptorType_Sampler:
+                if (entry.dimension != ResourceViewDimension_Unknown) return false;
+                break;
+            default:
+                return false;
+        }
+
+        const U64 bindingIndex = offsets[entry.space] + entry.offset;
+        const U64 nextOffset = bindingIndex + entry.numDescriptors;
+        U64& tableCount = entry.type == DescriptorType_Sampler ? samplerCount : resourceCount;
+        tableCount += entry.numDescriptors;
+        if (bindingIndex > std::numeric_limits<uint32_t>::max() ||
+            nextOffset > std::numeric_limits<uint32_t>::max() ||
+            tableCount > std::numeric_limits<uint32_t>::max())
+            return false;
+        offsets[entry.space] = nextOffset;
+
+        if (sets.size() <= entry.space)
+            sets.resize(entry.space + 1);
+        VkDescriptorSetLayoutBinding binding = {};
+        binding.binding = static_cast<uint32_t>(bindingIndex);
+        binding.descriptorType = Descriptor::resolveType(entry.type, entry.dimension);
+        binding.descriptorCount = entry.numDescriptors;
+        binding.stageFlags = VK_SHADER_STAGE_ALL;
+        switch (binding.descriptorType)
+        {
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: uniformBuffers += entry.numDescriptors; break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: storageBuffers += entry.numDescriptors; break;
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: sampledImages += entry.numDescriptors; break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: storageImages += entry.numDescriptors; break;
+            default: break;
+        }
+        sets[entry.space].push_back(binding);
+    }
+    return uniformBuffers <= limits.maxPerStageDescriptorUniformBuffers &&
+        uniformBuffers <= limits.maxDescriptorSetUniformBuffers &&
+        storageBuffers <= limits.maxPerStageDescriptorStorageBuffers &&
+        storageBuffers <= limits.maxDescriptorSetStorageBuffers &&
+        sampledImages <= limits.maxPerStageDescriptorSampledImages &&
+        sampledImages <= limits.maxDescriptorSetSampledImages &&
+        storageImages <= limits.maxPerStageDescriptorStorageImages &&
+        storageImages <= limits.maxDescriptorSetStorageImages &&
+        samplerCount <= limits.maxPerStageDescriptorSamplers &&
+        samplerCount <= limits.maxDescriptorSetSamplers &&
+        resourceCount <= limits.maxPerStageResources;
+}
+
+bool supportsDescriptorBindings(VkDevice device, const std::vector<std::vector<VkDescriptorSetLayoutBinding>>& sets)
+{
+    for (const auto& bindings : sets)
+    {
+        VkDescriptorSetLayoutCreateInfo info = {};
+        info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        info.bindingCount = static_cast<uint32_t>(bindings.size());
+        info.pBindings = bindings.data();
+        VkDescriptorSetLayoutSupport support = {};
+        support.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT;
+        vkGetDescriptorSetLayoutSupport(device, &info, &support);
+        if (!support.supported)
+            return false;
+    }
+    return true;
+}
+}
 
 VulkanDevice::VulkanDevice(VulkanAdapter* adapter, VkDevice device, 
     const QueueIndices& queueIndices, 
@@ -54,7 +182,35 @@ VulkanDevice::~VulkanDevice()
 
 void VulkanDevice::release()
 {
+    auto processes = g_frameProcessMap.find(this);
+    if (processes != g_frameProcessMap.end())
+    {
+        for (VulkanFrameProcess* process : processes->second)
+        {
+            process->release();
+            delete process;
+        }
+        g_frameProcessMap.erase(processes);
+    }
+    if (m_device)
+    {
+        VkResult result = vkDeviceWaitIdle(m_device);
+        if (result != VK_SUCCESS)
+            R_ERROR("Vulkan", "Failed to wait before releasing device resources (VkResult %d).", result);
+        releasePersistentDescriptorSets(0);
+        for (auto& swapchain : m_swapchainMap)
+            swapchain.second.release();
+        m_swapchainMap.clear();
+        for (Resource* resource : m_resourceMap)
+            delete resource;
+        m_resourceMap.clear();
+        for (const auto& sampler : m_samplers)
+            vkDestroySampler(m_device, sampler.second, nullptr);
+        m_samplers.clear();
+    }
     m_pipelineSystem.release(m_device);
+    m_descriptorSetLayoutSystem.release(m_device);
+    m_descriptorLayouts.clear();
     if (m_device)
     {
         vkDestroyDevice(m_device, nullptr);
@@ -65,42 +221,551 @@ void VulkanDevice::release()
 Resource* VulkanDevice::createResource(const Resource::Description& description,
     void* pInitialData, uint initialSizeBytes)
 {
+    // TODO: this will be reworked to allow suballocation of resources from a single memory allocation.
+    // For now, we will create a single resource per allocation.
+    const uint resourceId = VulkanResource::makeResourceId();
+    if (resourceId == ResourceId::kBadId)
+        return nullptr;
+    std::vector<uint32_t> familyIndices;
+    for (uint32_t family : {m_queueIndices.graphics.familyIndex, m_queueIndices.compute.familyIndex,
+        m_queueIndices.copy.familyIndex})
+    {
+        if (family != QueueProperties::kBadIndex &&
+            std::find(familyIndices.begin(), familyIndices.end(), family) == familyIndices.end())
+            familyIndices.push_back(family);
+    }
+    if (description.type == ResourceType_Texture2D)
+    {
+        const VkFormat format = getVulkanFormat(description.format);
+        const ResourceUsageFlags allowed = ResourceUsage_ShaderResource | ResourceUsage_UnorderedAccess |
+            ResourceUsage_RenderTarget | ResourceUsage_DepthStencil;
+        if (!description.width || !description.height || !description.depthOrArraySize ||
+            format == VK_FORMAT_UNDEFINED || (description.usage & ~allowed) ||
+            !(description.usage & allowed) || pInitialData || initialSizeBytes ||
+            (description.memoryUsage != ResourceMemoryUsage_Default &&
+             description.memoryUsage != ResourceMemoryUsage_Immutable))
+        {
+            R_ERROR("Vulkan", "Unsupported or invalid 2D texture description.");
+            return nullptr;
+        }
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (description.usage & ResourceUsage_ShaderResource) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (description.usage & ResourceUsage_UnorderedAccess) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        if (description.usage & ResourceUsage_RenderTarget) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (description.usage & ResourceUsage_DepthStencil) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        VkImageFormatProperties formatProperties = {};
+        VkResult result = vkGetPhysicalDeviceImageFormatProperties(m_adapter->get(), format,
+            VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &formatProperties);
+        if (result != VK_SUCCESS || description.width > formatProperties.maxExtent.width ||
+            description.height > formatProperties.maxExtent.height ||
+            description.depthOrArraySize > formatProperties.maxArrayLayers)
+        {
+            R_ERROR("Vulkan", "Unsupported 2D texture format or dimensions (VkResult %d).", result);
+            return nullptr;
+        }
+        VkImageCreateInfo imageInfo = {};
+        imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imageInfo.imageType = VK_IMAGE_TYPE_2D;
+        imageInfo.format = format;
+        imageInfo.extent = { description.width, description.height, 1 };
+        imageInfo.mipLevels = 1;
+        imageInfo.arrayLayers = description.depthOrArraySize;
+        imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+        imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+        imageInfo.usage = usage;
+        imageInfo.sharingMode = familyIndices.size() > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        if (familyIndices.size() > 1)
+        {
+            imageInfo.queueFamilyIndexCount = static_cast<uint32_t>(familyIndices.size());
+            imageInfo.pQueueFamilyIndices = familyIndices.data();
+        }
+        imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage image = VK_NULL_HANDLE;
+        result = vkCreateImage(m_device, &imageInfo, nullptr, &image);
+        if (result != VK_SUCCESS)
+        {
+            R_ERROR("Vulkan", "Failed to create image (VkResult %d).", result);
+            return nullptr;
+        }
+        VkMemoryRequirements requirements = {};
+        vkGetImageMemoryRequirements(m_device, image, &requirements);
+        const VkPhysicalDeviceMemoryProperties properties = m_adapter->getMemoryProperties();
+        uint32_t memoryType = properties.memoryTypeCount;
+        for (uint32_t i = 0; i < properties.memoryTypeCount; ++i)
+        {
+            if ((requirements.memoryTypeBits & (1u << i)) &&
+                (properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            {
+                memoryType = i;
+                break;
+            }
+        }
+        if (memoryType == properties.memoryTypeCount)
+        {
+            R_ERROR("Vulkan", "No compatible image memory type.");
+            vkDestroyImage(m_device, image, nullptr);
+            return nullptr;
+        }
+        VkMemoryAllocateInfo allocationInfo = {};
+        allocationInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocationInfo.allocationSize = requirements.size;
+        allocationInfo.memoryTypeIndex = memoryType;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        result = vkAllocateMemory(m_device, &allocationInfo, nullptr, &memory);
+        if (result != VK_SUCCESS)
+        {
+            R_ERROR("Vulkan", "Failed to allocate image memory (VkResult %d).", result);
+            vkDestroyImage(m_device, image, nullptr);
+            return nullptr;
+        }
+        result = vkBindImageMemory(m_device, image, memory, 0);
+        if (result != VK_SUCCESS)
+        {
+            R_ERROR("Vulkan", "Failed to bind image memory (VkResult %d).", result);
+            vkDestroyImage(m_device, image, nullptr);
+            vkFreeMemory(m_device, memory, nullptr);
+            return nullptr;
+        }
+        VulkanResource* resource = new VulkanResource(m_device, image, { resourceId });
+        resource->setDescription(description);
+        resource->setInitialResourceState(ResourceState_Undefined);
+        resource->adoptMemory(memory, false);
+        m_resourceMap.insert(resource);
+        return resource;
+    }
+
+    const ResourceUsageFlags allowedBufferUsage = ResourceUsage_VertexBuffer | ResourceUsage_IndexBuffer |
+        ResourceUsage_ConstantBuffer | ResourceUsage_ShaderResource | ResourceUsage_UnorderedAccess |
+        ResourceUsage_IndirectBuffer;
+    if (description.type != ResourceType_Buffer || description.width == 0 ||
+        (description.usage & ~allowedBufferUsage) ||
+        (initialSizeBytes && (!pInitialData || initialSizeBytes > description.width)) ||
+        (pInitialData && !initialSizeBytes))
+    {
+        R_ERROR("Vulkan", "Unsupported or invalid resource description or initial data.");
+        return nullptr;
+    }
+
+    VkBufferUsageFlags usage = 0;
+    if (description.usage & ResourceUsage_VertexBuffer) usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    if (description.usage & ResourceUsage_IndexBuffer) usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    if (description.usage & ResourceUsage_ConstantBuffer) usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    if (description.usage & (ResourceUsage_ShaderResource | ResourceUsage_UnorderedAccess))
+        usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (description.usage & ResourceUsage_IndirectBuffer) usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+    const bool hostVisible = description.memoryUsage == ResourceMemoryUsage_Dynamic ||
+        description.memoryUsage == ResourceMemoryUsage_Staging ||
+        description.memoryUsage == ResourceMemoryUsage_Readback;
+    if (description.memoryUsage >= ResourceMemoryUsage_Count ||
+        (initialSizeBytes && !hostVisible))
+    {
+        R_ERROR("Vulkan", "Initial buffer data requires host-visible memory.");
+        return nullptr;
+    }
+
+    VkBufferCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.size = description.width;
+    info.usage = usage;
+    info.sharingMode = familyIndices.size() > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+    if (familyIndices.size() > 1)
+    {
+        info.queueFamilyIndexCount = static_cast<uint32_t>(familyIndices.size());
+        info.pQueueFamilyIndices = familyIndices.data();
+    }
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkResult result = vkCreateBuffer(m_device, &info, nullptr, &buffer);
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to create buffer (VkResult %d).", result);
+        return nullptr;
+    }
+    VkMemoryRequirements requirements = {};
+    vkGetBufferMemoryRequirements(m_device, buffer, &requirements);
+    const VkPhysicalDeviceMemoryProperties properties = m_adapter->getMemoryProperties();
+    const VkMemoryPropertyFlags required = hostVisible
+        ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+        : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    uint32_t memoryType = properties.memoryTypeCount;
+    for (uint32_t i = 0; i < properties.memoryTypeCount; ++i)
+    {
+        if ((requirements.memoryTypeBits & (1u << i)) &&
+            (properties.memoryTypes[i].propertyFlags & required) == required)
+        {
+            memoryType = i;
+            break;
+        }
+    }
+    if (memoryType == properties.memoryTypeCount)
+    {
+        R_ERROR("Vulkan", "No compatible buffer memory type.");
+        vkDestroyBuffer(m_device, buffer, nullptr);
+        return nullptr;
+    }
+    VkMemoryAllocateInfo allocationInfo = {};
+    allocationInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocationInfo.allocationSize = requirements.size;
+    allocationInfo.memoryTypeIndex = memoryType;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    result = vkAllocateMemory(m_device, &allocationInfo, nullptr, &memory);
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to allocate buffer memory (VkResult %d).", result);
+        vkDestroyBuffer(m_device, buffer, nullptr);
+        return nullptr;
+    }
+    result = vkBindBufferMemory(m_device, buffer, memory, 0);
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to bind buffer memory (VkResult %d).", result);
+        vkDestroyBuffer(m_device, buffer, nullptr);
+        vkFreeMemory(m_device, memory, nullptr);
+        return nullptr;
+    }
+    VulkanResource* resource = new VulkanResource(m_device, buffer, { resourceId });
+    resource->setDescription(description);
+    resource->adoptMemory(memory, hostVisible);
+    if (initialSizeBytes)
+    {
+        void* mapped = resource->map({0, initialSizeBytes});
+        if (!mapped)
+        {
+            delete resource;
+            return nullptr;
+        }
+        std::memcpy(mapped, pInitialData, initialSizeBytes);
+        resource->unmap(mapped, {0, initialSizeBytes});
+    }
+    m_resourceMap.insert(resource);
+    return resource;
+}
+
+DescriptorLayoutHandle VulkanDevice::createDescriptorLayout(const DescriptorTableLayout* entries, uint count)
+{
+    std::vector<std::vector<VkDescriptorSetLayoutBinding>> sets;
+    const VkPhysicalDeviceLimits limits = VulkanAdapter::gatherProperties(m_adapter->get()).limits;
+    if (!buildDescriptorBindings(entries, count, limits, sets) || !supportsDescriptorBindings(m_device, sets))
+    {
+        R_ERROR("Vulkan", "Invalid descriptor layout.");
+        return {};
+    }
+
+    DescriptorLayoutHandle handle;
+    handle.value = nextDescriptorLayoutId.fetch_add(1);
+    std::vector<DescriptorTableLayout> copy;
+    if (count)
+        copy.assign(entries, entries + count);
+    m_descriptorLayouts.emplace(handle.value, std::move(copy));
+    return handle;
+}
+
+ResultCode VulkanDevice::freeDescriptorLayout(DescriptorLayoutHandle layout)
+{
+    return m_descriptorLayouts.erase(layout.value) ? RecluseResult_Ok : RecluseResult_NotFound;
+}
+
+PersistentResourceTable VulkanDevice::createPersistentResourceTable(DescriptorLayoutHandle layout, const ResourceView* views, uint count)
+{
+    auto it = m_descriptorLayouts.find(layout.value);
+    if (it == m_descriptorLayouts.end() || !views || !count)
+    {
+        R_ERROR("Vulkan", "Invalid persistent resource table description.");
+        return {};
+    }
+    uint index = 0;
+    for (const auto& entry : it->second)
+    {
+        if (entry.type == DescriptorType_Sampler)
+            continue;
+        for (uint i = 0; i < entry.numDescriptors; ++i)
+        {
+            if (index >= count)
+            {
+                R_ERROR("Vulkan", "Persistent resource table has the wrong number of entries.");
+                return {};
+            }
+            const Descriptor* view = findResourceView(views[index++]);
+            const ResourceViewType expected = entry.type == DescriptorType_ConstantBuffer ? ResourceViewType_ConstantBuffer :
+                entry.type == DescriptorType_ShaderResource ? ResourceViewType_ShaderResource : ResourceViewType_UnorderedAccess;
+            if (!view || view->viewType != expected || view->dimension != entry.dimension ||
+                m_resourceMap.find(view->resource) == m_resourceMap.end())
+            {
+                R_ERROR("Vulkan", "Persistent resource table contains an incompatible view.");
+                return {};
+            }
+        }
+    }
+    if (index != count)
+    {
+        R_ERROR("Vulkan", "Persistent resource table has the wrong number of entries.");
+        return {};
+    }
+    PersistentResourceTable handle{nextPersistentTableId.fetch_add(1)};
+    if (!handle.isValid()) return {};
+    m_persistentResources.emplace(handle.value, PersistentTableData<ResourceView>{it->second, std::vector<ResourceView>(views, views + count)});
+    return handle;
+}
+
+PersistentSamplerTable VulkanDevice::createPersistentSamplerTable(DescriptorLayoutHandle layout, const SamplerId* samplers, uint count)
+{
+    auto it = m_descriptorLayouts.find(layout.value);
+    if (it == m_descriptorLayouts.end() || !samplers || !count)
+    {
+        R_ERROR("Vulkan", "Invalid persistent sampler table description.");
+        return {};
+    }
+    uint expected = 0;
+    for (const auto& entry : it->second)
+        if (entry.type == DescriptorType_Sampler)
+            expected += entry.numDescriptors;
+    if (count != expected)
+    {
+        R_ERROR("Vulkan", "Persistent sampler table has the wrong number of entries.");
+        return {};
+    }
+    for (uint i = 0; i < count; ++i)
+        if (!getSampler(samplers[i]))
+        {
+            R_ERROR("Vulkan", "Persistent sampler table contains an invalid sampler.");
+            return {};
+        }
+    PersistentSamplerTable handle{nextPersistentTableId.fetch_add(1)};
+    if (!handle.isValid()) return {};
+    m_persistentSamplers.emplace(handle.value, PersistentTableData<SamplerId>{it->second, std::vector<SamplerId>(samplers, samplers + count)});
+    return handle;
+}
+
+ResultCode VulkanDevice::freePersistentResourceTable(PersistentResourceTable table)
+{
+    std::lock_guard<std::mutex> lock(m_persistentMutex);
+    auto it = m_persistentResources.find(table.value);
+    if (it == m_persistentResources.end()) return RecluseResult_NotFound;
+    VkResult result = vkDeviceWaitIdle(m_device);
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to wait before releasing persistent table (VkResult %d).", result);
+        return RecluseResult_Failed;
+    }
+    releasePersistentDescriptorSets(table.value);
+    m_persistentResources.erase(it);
+    return RecluseResult_Ok;
+}
+
+ResultCode VulkanDevice::freePersistentSamplerTable(PersistentSamplerTable table)
+{
+    std::lock_guard<std::mutex> lock(m_persistentMutex);
+    auto it = m_persistentSamplers.find(table.value);
+    if (it == m_persistentSamplers.end()) return RecluseResult_NotFound;
+    VkResult result = vkDeviceWaitIdle(m_device);
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to wait before releasing persistent table (VkResult %d).", result);
+        return RecluseResult_Failed;
+    }
+    releasePersistentDescriptorSets(table.value);
+    m_persistentSamplers.erase(it);
+    return RecluseResult_Ok;
+}
+
+void VulkanDevice::releasePersistentDescriptorSets(U64 tableId)
+{
+    for (auto it = m_persistentSets.begin(); it != m_persistentSets.end();)
+    {
+        if (!tableId || it->first[0] == tableId || it->first[1] == tableId)
+        {
+            it->second.pool.release(m_device);
+            it = m_persistentSets.erase(it);
+        }
+        else
+            ++it;
+    }
+}
+
+const std::vector<VkDescriptorSet>* VulkanDevice::findPersistentDescriptorSets(const PersistentDescriptorKey& key) const
+{
+    auto it = m_persistentSets.find(key);
+    return it == m_persistentSets.end() ? nullptr : &it->second.sets;
+}
+
+void VulkanDevice::storePersistentDescriptorSets(PersistentDescriptorKey key, DescriptorPool&& pool, std::vector<VkDescriptorSet>&& sets) const
+{
+    PersistentDescriptorAllocation allocation;
+    allocation.pool = std::move(pool);
+    allocation.sets = std::move(sets);
+    m_persistentSets.emplace(std::move(key), std::move(allocation));
+}
+
+bool VulkanDevice::getPersistentResourceTable(PersistentResourceTable table, const PipelineLayout& layout, std::vector<ResourceView>& views) const
+{
+    auto it = m_persistentResources.find(table.value);
+    if (it == m_persistentResources.end() || !matchesTableLayout(it->second.layout, layout))
+        return false;
+    views = it->second.entries;
+    return true;
+}
+
+bool VulkanDevice::getPersistentSamplerTable(PersistentSamplerTable table, const PipelineLayout& layout, std::vector<SamplerId>& samplers) const
+{
+    auto it = m_persistentSamplers.find(table.value);
+    if (it == m_persistentSamplers.end() || !matchesTableLayout(it->second.layout, layout))
+        return false;
+    samplers = it->second.entries;
+    return true;
+}
+
+SamplerId VulkanDevice::createSampler(const SamplerDescription& description)
+{
+    const VkPhysicalDeviceLimits limits = VulkanAdapter::gatherProperties(m_adapter->get()).limits;
+    const auto validAddress = [](SamplerAddressMode mode) {
+        return mode >= SamplerAddressMode_Repeat && mode <= SamplerAddressMode_ClampToBorder;
+    };
+    if (!validAddress(description.addressModeU) || !validAddress(description.addressModeV) ||
+        !validAddress(description.addressModeW) ||
+        (description.magFilter != Filter_Linear && description.magFilter != Filter_Nearest) ||
+        (description.minFilter != Filter_Linear && description.minFilter != Filter_Nearest) ||
+        (description.mipMapMode != SamplerMipMapMode_Linear &&
+         description.mipMapMode != SamplerMipMapMode_Nearest) ||
+        description.compareOp < CompareOp_Never || description.compareOp > CompareOp_Always ||
+        description.borderColor < BorderColor_TransparentBlack || description.borderColor > BorderColor_OpaqueWhite ||
+        !std::isfinite(description.minLod) || !std::isfinite(description.maxLod) ||
+        !std::isfinite(description.mipLodBias) || !std::isfinite(description.maxAnisotropy) ||
+        description.minLod > description.maxLod ||
+        std::abs(description.mipLodBias) > limits.maxSamplerLodBias ||
+        description.maxAnisotropy < 0 || description.maxAnisotropy > 1)
+    {
+        R_ERROR("Vulkan", "Invalid or unsupported sampler description.");
+        return 0;
+    }
+
+    static const VkSamplerAddressMode addresses[] = {
+        VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+    };
+    static const VkBorderColor borders[] = {
+        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+        VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
+    };
+    VkSamplerCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    info.magFilter = description.magFilter == Filter_Linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    info.minFilter = description.minFilter == Filter_Linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    info.mipmapMode = description.mipMapMode == SamplerMipMapMode_Linear
+        ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    info.addressModeU = addresses[description.addressModeU];
+    info.addressModeV = addresses[description.addressModeV];
+    info.addressModeW = addresses[description.addressModeW];
+    info.mipLodBias = description.mipLodBias;
+    info.maxAnisotropy = 1.0f;
+    info.compareEnable = description.compareEnable;
+    info.compareOp = static_cast<VkCompareOp>(description.compareOp);
+    info.minLod = description.minLod;
+    info.maxLod = description.maxLod;
+    info.borderColor = borders[description.borderColor];
+    VkSampler sampler = VK_NULL_HANDLE;
+    VkResult result = vkCreateSampler(m_device, &info, nullptr, &sampler);
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to create sampler (VkResult %d).", result);
+        return 0;
+    }
+    SamplerId id = nextSamplerId.fetch_add(1);
+    if (!id)
+    {
+        R_ERROR("Vulkan", "Sampler handle space exhausted.");
+        vkDestroySampler(m_device, sampler, nullptr);
+        return 0;
+    }
+    m_samplers.emplace(id, sampler);
+    return id;
+}
+
+ResultCode VulkanDevice::freeSampler(SamplerId sampler)
+{
+    auto it = m_samplers.find(sampler);
+    if (it == m_samplers.end())
+        return RecluseResult_NotFound;
+    for (const auto& table : m_persistentSamplers)
+        if (std::find(table.second.entries.begin(), table.second.entries.end(), sampler) != table.second.entries.end())
+        {
+            R_ERROR("Vulkan", "Cannot free a sampler referenced by a persistent table.");
+            return RecluseResult_Failed;
+        }
+    VkResult result = vkDeviceWaitIdle(m_device);
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to wait before freeing sampler (VkResult %d).", result);
+        return RecluseResult_Failed;
+    }
+    vkDestroySampler(m_device, it->second, nullptr);
+    m_samplers.erase(it);
+    return RecluseResult_Ok;
+}
+
+const Descriptor* VulkanDevice::findResourceView(ResourceView view) const
+{
+    if (!view)
+        return nullptr;
+    for (Resource* resource : m_resourceMap)
+    {
+        const Descriptor* descriptor = static_cast<VulkanResource*>(resource)->findView(view);
+        if (descriptor)
+            return descriptor;
+    }
+    for (const auto& swapchain : m_swapchainMap)
+    {
+        const Descriptor* descriptor = swapchain.second.findResourceView(view);
+        if (descriptor)
+            return descriptor;
+    }
     return nullptr;
 }
 
 Pipeline VulkanDevice::createPipeline(const PipelineDescription& description)
 {
-    const size_t tables = description.layout.sizeBytes / sizeof(DescriptorTableLayout);
-    const DescriptorTableLayout* layouts = reinterpret_cast<const DescriptorTableLayout*>(description.layout.handle);
-    std::map<uint, std::vector<VkDescriptorSetLayoutBinding>> bindings;
-    std::map<uint, uint> bindOffset;
+    const DescriptorTableLayout* layouts = nullptr;
+    size_t tables = 0;
+    if (description.layoutHandle.isValid())
+    {
+        auto it = m_descriptorLayouts.find(description.layoutHandle.value);
+        if (it == m_descriptorLayouts.end())
+        {
+            R_ERROR("Vulkan", "Descriptor layout handle is invalid or belongs to another device.");
+            return Pipeline();
+        }
+        layouts = it->second.data();
+        tables = it->second.size();
+    }
+    else
+    {
+        if (description.layout.sizeBytes % sizeof(DescriptorTableLayout) != 0)
+        {
+            R_ERROR("Vulkan", "Descriptor layout size is invalid.");
+            return Pipeline();
+        }
+        layouts = reinterpret_cast<const DescriptorTableLayout*>(description.layout.handle);
+        tables = description.layout.sizeBytes / sizeof(DescriptorTableLayout);
+    }
+    std::vector<std::vector<VkDescriptorSetLayoutBinding>> bindings;
+    const VkPhysicalDeviceLimits limits = VulkanAdapter::gatherProperties(m_adapter->get()).limits;
+    if (!buildDescriptorBindings(layouts, tables, limits, bindings) || !supportsDescriptorBindings(m_device, bindings))
+    {
+        R_ERROR("Vulkan", "Invalid descriptor layout.");
+        return Pipeline();
+    }
     std::vector<DescriptorSetLayout::Id> setLayoutIds;
     std::vector<VkDescriptorSetLayout> descriptorSetLayouts;
-
-    for (uint tableIdx = 0; tableIdx < tables; ++tableIdx)
-    {
-        const DescriptorTableLayout& tableLayout = layouts[tableIdx];
-        auto it = bindings.find(tableLayout.space);
-        if (it == bindings.end()) 
-        {
-            bindings.insert(std::make_pair(tableLayout.space, std::vector<VkDescriptorSetLayoutBinding>{ }));
-            bindOffset.insert(std::make_pair(tableLayout.space, 0));
-        }
-
-        VkDescriptorSetLayoutBinding binding = { };
-        binding.descriptorType = Descriptor::resolveType(tableLayout.type, tableLayout.dimension);
-        binding.descriptorCount = tableLayout.numDescriptors;
-        binding.binding = bindOffset[tableLayout.space] + tableLayout.offset;
-        binding.stageFlags = VK_SHADER_STAGE_ALL;
-
-        bindOffset[tableLayout.space] += tableLayout.offset + tableLayout.numDescriptors;
-    }
-
-    for (auto it = bindings.begin(); it != bindings.end(); ++it)
+    for (const auto& setBindings : bindings)
     {
         setLayoutIds.push_back(m_descriptorSetLayoutSystem.createSetLayout(m_device, 
-            it->second.data(), it->second.size()));
+            setBindings.data(), static_cast<uint>(setBindings.size())));
         descriptorSetLayouts.push_back(m_descriptorSetLayoutSystem.get(setLayoutIds.back()));
+        if (descriptorSetLayouts.back() == VK_NULL_HANDLE)
+        {
+            R_ERROR("Vulkan", "Failed to create descriptor set layout.");
+            return Pipeline();
+        }
     }
     
     PipelineSystem::Description desc = { };
@@ -108,10 +773,11 @@ Pipeline VulkanDevice::createPipeline(const PipelineDescription& description)
     desc.layouts = descriptorSetLayouts.data();
     desc.numLayouts = descriptorSetLayouts.size();
     desc.ids = setLayoutIds.data();
+    desc.entries = layouts;
+    desc.numEntries = static_cast<uint>(tables);
 
     PipelineId id = m_pipelineSystem.createPipeline(m_device, desc, description.allowCaching);
     Pipeline pipeline(id);
-    R_ASSERT(pipeline.isValid());
     return pipeline;
 }
 
@@ -130,9 +796,18 @@ Swapchain* VulkanDevice::createSwapchain(const Swapchain::Description& descripti
     return nullptr;
 }
 
+bool VulkanDevice::ownsSwapchain(const Swapchain* swapchain) const
+{
+    for (const auto& entry : m_swapchainMap)
+        if (&entry.second == swapchain)
+            return true;
+    return false;
+}
+
 ResultCode VulkanDevice::freeSwapchain(Swapchain* swapchain)
 {
     if (!swapchain) return RecluseResult_NullPtrExcept;
+    if (!ownsSwapchain(swapchain)) return RecluseResult_NotFound;
     VulkanSwapchain* native = dynamic_cast<VulkanSwapchain*>(swapchain);
     if (native)
     {
@@ -140,6 +815,12 @@ ResultCode VulkanDevice::freeSwapchain(Swapchain* swapchain)
         auto it = m_swapchainMap.find(surface);
         if (it != m_swapchainMap.end())
         {
+            VkResult result = vkDeviceWaitIdle(m_device);
+            if (result != VK_SUCCESS)
+            {
+                R_ERROR("Vulkan", "Failed to wait before freeing swapchain (VkResult %d).", result);
+                return RecluseResult_Failed;
+            }
             it->second.release();
             m_swapchainMap.erase(it);
             return RecluseResult_Ok;
@@ -150,7 +831,9 @@ ResultCode VulkanDevice::freeSwapchain(Swapchain* swapchain)
 
 ResultCode VulkanDevice::freePipeline(Pipeline pipeline)
 {
-    return pipeline.isValid() ? RecluseResult_Ok : RecluseResult_NoImpl;
+    if (!pipeline.isValid())
+        return RecluseResult_InvalidArgs;
+    return m_pipelineSystem.destroyPipeline(m_device, pipeline.getId()) ? RecluseResult_Ok : RecluseResult_NotFound;
 }
 
 Fence VulkanDevice::createFence()
@@ -187,6 +870,11 @@ void VulkanDevice::internalFreeFence(VkFence fence)
 
 FrameProcess* VulkanDevice::createFrameProcess(const FrameProcess::Description& description)
 {
+    if (!description.maxFramesInFlight || !description.numCommandListJobThreads)
+    {
+        R_ERROR("Vulkan", "Frame processing requires at least one frame and one worker thread.");
+        return nullptr;
+    }
     auto& it = g_frameProcessMap[this];
     
     it.push_back(new VulkanFrameProcess(this, m_queueIndices, description));
@@ -203,6 +891,11 @@ ResultCode VulkanDevice::freeFrameProcess(FrameProcess* frameProcess)
         {
             if (nativeProcess == *it)
             {
+                if (!submissionFailed() && nativeProcess->hasUnprocessedFrames())
+                {
+                    R_ERROR("Vulkan", "Cannot free a frame process with unprocessed frames.");
+                    return RecluseResult_Failed;
+                }
                 g_frameProcessMap[this].erase(it);
                 nativeProcess->release();
                 delete nativeProcess;
@@ -216,8 +909,31 @@ ResultCode VulkanDevice::freeFrameProcess(FrameProcess* frameProcess)
 ResultCode VulkanDevice::processFrame(FrameHandle frame)
 {
     if (frame == 0) return RecluseResult_NullPtrExcept;
-    
+    if (submissionFailed())
+    {
+        R_ERROR("Vulkan", "Cannot submit a frame after an unrecoverable frame submission failure.");
+        return RecluseResult_Failed;
+    }
+    bool owned = false;
+    for (const VulkanFrameProcess* process : g_frameProcessMap[this])
+        if (process->ownsFrame(frame))
+        {
+            owned = true;
+            break;
+        }
+    if (!owned)
+    {
+        R_ERROR("Vulkan", "Frame handle does not belong to this device.");
+        return RecluseResult_InvalidArgs;
+    }
     FrameStream* stream = reinterpret_cast<FrameStream*>(frame);
+    if (stream->processed || !stream->awaitingProcessing)
+    {
+        R_ERROR("Vulkan", "Frame has not ended or has already been submitted.");
+        return RecluseResult_Failed;
+    }
+    stream->processed = true;
+    stream->awaitingProcessing = false;
     UPtr address = stream->baseAddress;
     const UPtr endAddress = address + stream->sizeBytes;
 
@@ -241,7 +957,7 @@ ResultCode VulkanDevice::processFrame(FrameHandle frame)
 
                 SequentialBufferReader dataReader(data);
                 VkCommandBuffer* pCommandBuffers        = dataReader.consume<VkCommandBuffer>(numCommandLists);
-                VkPipelineStageFlags* pWaitFlags        = dataReader.consume<VkPipelineStageFlags>(numCommandLists);
+                VkPipelineStageFlags* pWaitFlags        = dataReader.consume<VkPipelineStageFlags>(std::max(1u, numCommandLists));
                 VkSemaphore* pWaitSemaphores            = dataReader.consume<VkSemaphore>(VulkanFrameProcess::kNumMaxWaitSemaphores);
                 VkSemaphore* pSignalSemaphores          = dataReader.consume<VkSemaphore>(VulkanFrameProcess::kNumMaxSignalSemaphores);
                 
@@ -256,7 +972,14 @@ ResultCode VulkanDevice::processFrame(FrameHandle frame)
                 submitInfo.pWaitSemaphores      = pWaitSemaphores;
 
                 VkQueue queue = queryQueue(commandQueueType);
-                vkQueueSubmit(queue, 1, &submitInfo, fence);
+                VkResult result = vkQueueSubmit(queue, 1, &submitInfo, fence);
+                if (result != VK_SUCCESS)
+                {
+                    R_ERROR("Vulkan", "Queue submission failed (VkResult %d).", result);
+                    invalidateSubmissionState();
+                    return RecluseResult_Failed;
+                }
+                stream->submittedFences.push_back(fence);
                 address += reader.bytesRead();
                 break;
             }
@@ -266,12 +989,10 @@ ResultCode VulkanDevice::processFrame(FrameHandle frame)
                 VkQueue queue           = queryQueue(CommandQueueType_Graphics);
 
                 VkResult result = vkQueuePresentKHR(queue, info);
-                switch (result)
+                if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
                 {
-                    case VK_ERROR_OUT_OF_DATE_KHR:
-                        break;
-                    case VK_SUBOPTIMAL_KHR:
-                        break;
+                    R_ERROR("Vulkan", "Queue presentation failed (VkResult %d).", result);
+                    return RecluseResult_Failed;
                 }
                 address += sizeof(VkPresentInfoKHR);
                 break;
@@ -293,7 +1014,9 @@ VkQueue VulkanDevice::queryQueue(CommandQueueType queueType)
         case CommandQueueType_Copy:
             return m_copyQueue;
         case CommandQueueType_Graphics:
-        default: return m_graphicsQueue;
+            return m_graphicsQueue;
+        default:
+            return VK_NULL_HANDLE;
     }
     return VK_NULL_HANDLE;
 }
@@ -301,6 +1024,24 @@ VkQueue VulkanDevice::queryQueue(CommandQueueType queueType)
 ResultCode VulkanDevice::freeResource(Resource* resource)
 {
     if (!resource) return RecluseResult_NullPtrExcept;
+    auto it = m_resourceMap.find(resource);
+    if (it == m_resourceMap.end())
+        return RecluseResult_NotFound;
+    for (const auto& table : m_persistentResources)
+        for (ResourceView view : table.second.entries)
+            if (static_cast<VulkanResource*>(resource)->findView(view))
+            {
+                R_ERROR("Vulkan", "Cannot free a resource referenced by a persistent table.");
+                return RecluseResult_Failed;
+            }
+    VkResult result = vkDeviceWaitIdle(m_device);
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to wait before freeing resource (VkResult %d).", result);
+        return RecluseResult_Failed;
+    }
+    m_resourceMap.erase(it);
+    delete resource;
     return RecluseResult_Ok;
 }
 } // Vulkan

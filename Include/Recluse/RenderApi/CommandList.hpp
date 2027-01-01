@@ -138,11 +138,23 @@ public:
 
     void bindPipeline(Pipeline* pipeline);
 
-    // Binds a resource table to the command list. Instance will affect the storage behavior of the resource table.
-    // Static: Stores and keeps the initial resource table persistent, which should increase binding performance, but also increase memory use.
-    // Dynamic: Original, reduces memory, but requires table to consistently update, incurring a minimal performance cost.
+    // Buffers must have the corresponding usage and remain alive through encoding and GPU use.
+    void bindVertexBuffer(U32 binding, Resource* buffer, U64 offsetBytes = 0);
+    void bindIndexBuffer(Resource* buffer, IndexType type, U64 offsetBytes = 0);
+
+    // Viewport and scissor are dynamic pipeline state, and must both be set before drawing.
+    // Bundles do not inherit them from the primary list, so a bundle that draws must set its own.
+    void setViewport(const Viewport& viewport);
+    void setScissor(const Rect& scissor);
+
+    // Copies the table bytes into command-list storage. Snapshots last until
+    // reset, including when instance is Static. Views and samplers must outlive
+    // encoding and GPU use.
     void bindResourceTable(void* resourceTablePtr, uint sizeBytes, Instance instance = Instance_Dynamic);
     void bindSamplerTable(void* samplerTablePtr, uint sizeBytes, Instance instance = Instance_Dynamic);  // Binds a sampler table to the command list.
+    // Persistent handles must remain valid through encoding and submission.
+    void bindResourceTable(PersistentResourceTable table);
+    void bindSamplerTable(PersistentSamplerTable table);
 
     void executeBundles(CommandList** bundles, U32 numBundles);
 
@@ -153,8 +165,9 @@ public:
     template<typename ResourceTableType>
     ResourceTableType* allocateResourceTable(U32 numTables = 1)
     {
-        ResourceTableType* table = m_resourceAllocator.allocate<ResourceTableType>(numTables * sizeof(ResourceTableType));
-        return table;
+        static_assert(alignof(ResourceTableType) <= 65535, "Resource table alignment is too large.");
+        return static_cast<ResourceTableType*>(m_resourceAllocator.allocate(
+            static_cast<U64>(numTables) * sizeof(ResourceTableType), static_cast<U16>(alignof(ResourceTableType))));
     }
 
     // Sampler table is a table of samplers that can be bound to the command list.
@@ -162,8 +175,9 @@ public:
     template<typename SamplerTableType>
     SamplerTableType* allocateSamplerTable(U32 numTables = 1)
     {
-        SamplerTableType* table = m_resourceAllocator.allocate<SamplerTableType>(numTables * sizeof(SamplerTableType));
-        return table;
+        static_assert(alignof(SamplerTableType) <= 65535, "Sampler table alignment is too large.");
+        return static_cast<SamplerTableType*>(m_resourceAllocator.allocate(
+            static_cast<U64>(numTables) * sizeof(SamplerTableType), static_cast<U16>(alignof(SamplerTableType))));
     }
     
     // Reset the command list, and free all resources allocated by the command list.

@@ -27,8 +27,6 @@ public:
 
     // Initialize the swapchain.
     void                        initialize();
-    VulkanResource&             getNativeResource(ResourceId id);
-
     // Release the swapchain, this is essential for destroying the swaphain resources.
     void                        release();
 
@@ -36,8 +34,9 @@ public:
 
     Bool                        isValid() const override { return (m_swapchain != VK_NULL_HANDLE); }
     uint                        currentImageIndex() const { return m_currentImageIndex; }
-    uint                        aquireNextFrameIndex(VkSemaphore waitSemaphore);
+    VkResult                    acquireNextFrameIndex(VkSemaphore waitSemaphore);
     VkSemaphore                 currentSignalSemaphore() const { return m_signalSemaphores[currentImageIndex()]; }
+    const Descriptor*           findResourceView(ResourceView view) const;
 
     VkSwapchainKHR             get() const { return m_swapchain; }
 

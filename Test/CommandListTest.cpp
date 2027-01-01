@@ -41,3 +41,97 @@ TEST(CommandListTest, SimpleCommand)
 
     EXPECT_EQ(list.getNumChunks(), 0);
 }
+
+TEST(CommandListTest, TableBindingsCaptureIndependentSnapshots)
+{
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    ResourceView resources[] = { 11, 22 };
+    SamplerId samplers[] = { 33, 44 };
+
+    list.begin();
+    list.bindResourceTable(resources, sizeof(resources));
+    list.bindSamplerTable(samplers, sizeof(samplers), Instance_Static);
+    resources[0] = 55;
+    samplers[0] = 66;
+    list.bindResourceTable(resources, sizeof(resources));
+    list.end();
+
+    UPtr cursor = list.getPrimaryChunk().baseAddress + sizeof(CommandHeader);
+    CommandHeader* header = reinterpret_cast<CommandHeader*>(cursor);
+    ASSERT_EQ(header->opcode, CommandOpcode_BindResourceTable);
+    auto* first = CommandHeader::dataOffset<BindResourceTableCommand>(header);
+    EXPECT_EQ(first->sizeBytes, sizeof(resources));
+    EXPECT_EQ(reinterpret_cast<const ResourceView*>(first->resourceTablePtr)[0], 11u);
+    EXPECT_EQ(reinterpret_cast<const ResourceView*>(first->resourceTablePtr)[1], 22u);
+
+    cursor += CommandHeader::packetSizeBytes(header);
+    header = reinterpret_cast<CommandHeader*>(cursor);
+    ASSERT_EQ(header->opcode, CommandOpcode_BindSamplerTable);
+    auto* sampler = CommandHeader::dataOffset<BindSamplerTableCommand>(header);
+    EXPECT_EQ(sampler->instance, Instance_Static);
+    EXPECT_EQ(reinterpret_cast<const SamplerId*>(sampler->samplerTablePtr)[0], 33u);
+    EXPECT_EQ(reinterpret_cast<const SamplerId*>(sampler->samplerTablePtr)[1], 44u);
+
+    cursor += CommandHeader::packetSizeBytes(header);
+    header = reinterpret_cast<CommandHeader*>(cursor);
+    ASSERT_EQ(header->opcode, CommandOpcode_BindResourceTable);
+    auto* second = CommandHeader::dataOffset<BindResourceTableCommand>(header);
+    EXPECT_EQ(reinterpret_cast<const ResourceView*>(second->resourceTablePtr)[0], 55u);
+    EXPECT_NE(first->resourceTablePtr, second->resourceTablePtr);
+}
+
+TEST(CommandListTest, RecordsIndexedBufferBindings)
+{
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    list.begin();
+    list.bindVertexBuffer(3, nullptr, 24);
+    list.bindIndexBuffer(nullptr, IndexType_Unsigned32, 12);
+    list.drawIndexedInstanced(36, 2, 4, -7, 5);
+    list.end();
+
+    UPtr cursor = list.getPrimaryChunk().baseAddress + sizeof(CommandHeader);
+    auto* header = reinterpret_cast<CommandHeader*>(cursor);
+    ASSERT_EQ(header->opcode, CommandOpcode_BindVertexBuffer);
+    const auto* vertex = CommandHeader::dataOffset<BindVertexBufferCommand>(header);
+    EXPECT_EQ(vertex->buffer, nullptr);
+    EXPECT_EQ(vertex->binding, 3u);
+    EXPECT_EQ(vertex->offsetBytes, 24u);
+    cursor += CommandHeader::packetSizeBytes(header);
+    header = reinterpret_cast<CommandHeader*>(cursor);
+    ASSERT_EQ(header->opcode, CommandOpcode_BindIndexBuffer);
+    const auto* index = CommandHeader::dataOffset<BindIndexBufferCommand>(header);
+    EXPECT_EQ(index->buffer, nullptr);
+    EXPECT_EQ(index->type, IndexType_Unsigned32);
+    EXPECT_EQ(index->offsetBytes, 12u);
+    cursor += CommandHeader::packetSizeBytes(header);
+    header = reinterpret_cast<CommandHeader*>(cursor);
+    ASSERT_EQ(header->opcode, CommandOpcode_DrawIndexedInstanced);
+    const auto* draw = CommandHeader::dataOffset<DrawIndexedInstancedCommand>(header);
+    EXPECT_EQ(draw->indexCount, 36u);
+    EXPECT_EQ(draw->instanceCount, 2u);
+    EXPECT_EQ(draw->startIndex, 4u);
+    EXPECT_EQ(draw->baseVertex, -7);
+    EXPECT_EQ(draw->startInstance, 5u);
+}
+
+TEST(CommandListTest, AllocateTypedTables)
+{
+    struct alignas(16) ResourceTable { ResourceView views[2]; };
+    struct SamplerTable { SamplerId samplers[2]; };
+
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    ResourceTable* resources = list.allocateResourceTable<ResourceTable>(2);
+    SamplerTable* samplers = list.allocateSamplerTable<SamplerTable>();
+    ASSERT_NE(resources, nullptr);
+    ASSERT_NE(samplers, nullptr);
+    EXPECT_EQ(reinterpret_cast<UPtr>(resources) % alignof(ResourceTable), 0u);
+    resources[0].views[0] = 1;
+    resources[1].views[1] = 2;
+    samplers->samplers[1] = 3;
+    EXPECT_EQ(resources[0].views[0], 1u);
+    EXPECT_EQ(resources[1].views[1], 2u);
+    EXPECT_EQ(samplers->samplers[1], 3u);
+}
