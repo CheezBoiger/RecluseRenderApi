@@ -428,6 +428,26 @@ void VulkanCommandListEncoder::encodeEnd(const CommandStreamChunk& chunk, UPtr, 
     m_result = vkEndCommandBuffer(tracker.commandbuffer);
 }
 
+// Queues can't name stages or accesses they don't support. A resource moving to or from such a use
+// is synchronized by waitForQueue, so the barrier only has to chain with that wait.
+static VkPipelineStageFlags getQueueStage(VkQueueFlags queueFlags, VkAccessFlags& access)
+{
+    constexpr VkAccessFlags graphicsAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+    constexpr VkAccessFlags transferQueueAccess = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+        VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    VkAccessFlags unsupported = 0;
+    if (!(queueFlags & VK_QUEUE_GRAPHICS_BIT))
+        unsupported = (queueFlags & VK_QUEUE_COMPUTE_BIT) ? graphicsAccess : ~transferQueueAccess;
+    if (access & unsupported)
+    {
+        access &= ~unsupported;
+        return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
+    return getDestinationPipelineStage(access);
+}
+
 void VulkanCommandListEncoder::encodeBarrierTransition(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
 {
     R_ASSERT_FORMAT(chunk.type == CommandType_Primary, "Barriers can only be executed on primary command lists! Command list id=%d", chunk.id);
@@ -465,8 +485,8 @@ void VulkanCommandListEncoder::encodeBarrierTransition(const CommandStreamChunk&
             memoryBarrier.subresourceRange.layerCount = nativeResource->getDescription().depthOrArraySize;
             memoryBarrier.subresourceRange.levelCount = 1;
 
-            VkPipelineStageFlags srcPipelineStage = getDestinationPipelineStage(memoryBarrier.srcAccessMask);
-            VkPipelineStageFlags dstPipelineStage = getDestinationPipelineStage(memoryBarrier.dstAccessMask);
+            VkPipelineStageFlags srcPipelineStage = getQueueStage(tracker.queueFlags, memoryBarrier.srcAccessMask);
+            VkPipelineStageFlags dstPipelineStage = getQueueStage(tracker.queueFlags, memoryBarrier.dstAccessMask);
             barriers[{ srcPipelineStage, dstPipelineStage }].imageBarriers.push_back(memoryBarrier);
         }
         else
@@ -480,8 +500,8 @@ void VulkanCommandListEncoder::encodeBarrierTransition(const CommandStreamChunk&
             memoryBarrier.offset = 0;
             memoryBarrier.size = VK_WHOLE_SIZE;
             memoryBarrier.buffer = nativeResource->getAs<VkBuffer>();
-            VkPipelineStageFlags srcPipelineStage = getDestinationPipelineStage(memoryBarrier.srcAccessMask);
-            VkPipelineStageFlags dstPipelineStage = getDestinationPipelineStage(memoryBarrier.dstAccessMask);
+            VkPipelineStageFlags srcPipelineStage = getQueueStage(tracker.queueFlags, memoryBarrier.srcAccessMask);
+            VkPipelineStageFlags dstPipelineStage = getQueueStage(tracker.queueFlags, memoryBarrier.dstAccessMask);
             barriers[{ srcPipelineStage, dstPipelineStage }].bufferBarriers.push_back(memoryBarrier);
         }
     }

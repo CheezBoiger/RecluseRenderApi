@@ -112,7 +112,10 @@ struct Frame
     FrameStream                                                     frameStream;
     std::map<U64, ThreadContext>                                    threadContexts;
     VkSemaphore                                                     frameSemaphore;
-    GlobalContext                                                   globalContext;
+    // Used by waitForQueue, and reused once the frame's fences are signaled.
+    std::vector<VkSemaphore>                                        queueSemaphores;
+    uint                                                            numQueueSemaphoresUsed = 0;
+    GlobalContext globalContext;
     TransientAllocator                                              transient;
     std::vector<AccelerationBuildBuffer>                            accelerationBuildBuffers;
     void                                                            reset(VkDevice device);
@@ -130,6 +133,7 @@ struct StateTracker
     uint                                queueFamilyIndex;
     U64                                 frameSerial;
     VulkanFrameProcess&                 frameProcess;
+    VkQueueFlags                        queueFlags;
 };
 
 class VulkanCommandListEncoder
@@ -260,6 +264,7 @@ public:
     FrameHandle                 endFrame() override;
 
     ResultCode                  onSubmitCommandLists(CommandQueueType type, CommandList** lists, uint numLists) override;
+    ResultCode                  waitForQueue(CommandQueueType waitingQueue, CommandQueueType signalingQueue) override;
     ResultCode                  waitForFences(Fence* fences, uint numFences) override;
     ResultCode                  signalFences(Fence* fences, uint numFences) override;
     ResultCode                  waitIdle() override;

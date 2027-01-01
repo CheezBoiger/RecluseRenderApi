@@ -1,6 +1,7 @@
 //
 #include "VulkanFrameProcess.hpp"
 #include "VulkanSwapchain.hpp"
+#include "VulkanAdapter.hpp"
 
 #include <Shared/CommandOps.hpp>
 
@@ -191,6 +192,7 @@ void Frame::reset(VkDevice device)
     frameStream.awaitingProcessing = false;
     frameStream.baseAddress = frameMemory.get_base_address();
     frameStream.sizeBytes   = 0;
+    numQueueSemaphoresUsed  = 0;
 
     frameMemory.clear();
     scratch.clear();
@@ -267,7 +269,7 @@ bool VulkanFrameProcess::ensureGraphicsSubmission(Frame& frame)
     for (; address < end; address += packetSize)
     {
         const auto queue = *reinterpret_cast<CommandQueueType*>(address + sizeof(SubmitType) + sizeof(uint) * 3);
-        if (queue == CommandQueueType_Graphics)
+        if (*reinterpret_cast<SubmitType*>(address) == SubmitType_CommandBuffers && queue == CommandQueueType_Graphics)
             return true;
     }
 
@@ -301,7 +303,7 @@ void VulkanFrameProcess::fillWaitSemaphores(Frame& frame, CommandQueueType type,
     for (; addr < endAddr; addr += sizeBytes)
     {
         const auto queue = *reinterpret_cast<CommandQueueType*>(addr + sizeof(SubmitType) + sizeof(uint) * 3);
-        if (queue == type)
+        if (*reinterpret_cast<SubmitType*>(addr) == SubmitType_CommandBuffers && queue == type)
         {
             uint* waitSemaphoreCount        = reinterpret_cast<uint*>(addr + sizeof(SubmitType) + sizeof(uint));
             const uint commandBufferCount   = *reinterpret_cast<uint*>(addr + sizeof(SubmitType));
@@ -324,7 +326,7 @@ void VulkanFrameProcess::fillSignalSemaphores(Frame& frame, CommandQueueType typ
     for (; addr < endAddr; addr += sizeBytes)
     {
         const auto queue = *reinterpret_cast<CommandQueueType*>(addr + sizeof(SubmitType) + sizeof(uint) * 3);
-        if (queue == type)
+        if (*reinterpret_cast<SubmitType*>(addr) == SubmitType_CommandBuffers && queue == type)
             lastGraphics = addr;
     }
     if (lastGraphics)
@@ -429,6 +431,12 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
     std::mutex buildStateMutex;
     std::unordered_map<VulkanAccelerationStructure*, AccelerationBuildState> pendingBuildStates;
 
+    uint32_t familyCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(m_device->getAdapter()->get(), &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(m_device->getAdapter()->get(), &familyCount, families.data());
+    const VkQueueFlags queueFlags = families[queryFamilyIndex(type)].queueFlags;
+
     auto func = [&] (Frame& frame, uint familyIndex, VkCommandBuffer* commandbufferOut, CommandStreamChunk chunk) -> void {
         ThreadContext& threadContext = frame.threadContexts[getCurrentThreadId()];
         CommandPoolContext& commandPoolContext = threadContext.commandPools[familyIndex];
@@ -439,7 +447,7 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
         StateTracker tracker = { frame.globalContext, cmdBuffer, commandPoolContext, 
             threadContext.descriptorPoolContext,
             m_device->getPipelineSystem(), m_device->getLayoutSystem(), *m_device, familyIndex,
-            frame.frameStream.serial, *this };
+            frame.frameStream.serial, *this, queueFlags };
         if (!cmdBuffer || encoder(chunk, tracker) != VK_SUCCESS)
             encodingFailed.store(true);
         else
@@ -530,6 +538,63 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
     return result;
 }
 
+ResultCode VulkanFrameProcess::waitForQueue(CommandQueueType waitingQueue, CommandQueueType signalingQueue)
+{
+    if (m_device->submissionFailed() || !m_frameReady)
+    {
+        R_ERROR("Vulkan", "Queue waits can only be recorded during an active frame.");
+        return RecluseResult_Failed;
+    }
+    if (!m_device->queryQueue(waitingQueue) || !m_device->queryQueue(signalingQueue))
+    {
+        R_ERROR("Vulkan", "Requested command queue is invalid or unavailable.");
+        return RecluseResult_InvalidArgs;
+    }
+
+    Frame& frame = m_frames[currentFrameIndex()];
+    VkDevice device = m_device->get();
+    if (frame.numQueueSemaphoresUsed == frame.queueSemaphores.size())
+    {
+        VkSemaphoreCreateInfo semaphoreInfo = {};
+        semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        VkSemaphore semaphore = VK_NULL_HANDLE;
+        VkResult result = vkCreateSemaphore(device, &semaphoreInfo, nullptr, &semaphore);
+        if (result != VK_SUCCESS)
+        {
+            R_ERROR("Vulkan", "Failed to create queue semaphore (VkResult %d).", result);
+            return RecluseResult_Failed;
+        }
+        frame.queueSemaphores.push_back(semaphore);
+    }
+    VkFenceCreateInfo fenceInfo = {};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    VkResult fenceResult = vkCreateFence(device, &fenceInfo, nullptr, &fence);
+    if (fenceResult != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to create submission fence (VkResult %d).", fenceResult);
+        return RecluseResult_Failed;
+    }
+    frame.frameStream.fences.push_back(fence);
+
+    PacketBuilder data(frame.scratch.allocate(sizeof(VkSemaphore)));
+    const UPtr semaphoreAddress = data.raw();
+    data.write<VkSemaphore>(frame.queueSemaphores[frame.numQueueSemaphoresUsed++]);
+
+    // Same size as a command buffer packet, so that the stream can be walked with a fixed stride.
+    const uint packetBytes = sizeof(SubmitType) + sizeof(uint) * 3 + sizeof(CommandQueueType) + sizeof(UPtr) + sizeof(VkFence) * kNumMaxSignalFences;
+    PacketBuilder packet(frame.frameMemory.allocate(packetBytes));
+    packet.write(SubmitType_Sync);
+    packet.write(static_cast<uint>(signalingQueue));
+    packet.write(0u);
+    packet.write(0u);
+    packet.write(waitingQueue);
+    packet.write<UPtr>(semaphoreAddress);
+    packet.write<VkFence>(fence);
+    frame.frameStream.sizeBytes += packetBytes;
+    return RecluseResult_Ok;
+}
+
 uint VulkanFrameProcess::queryFamilyIndex(CommandQueueType type)
 {
     uint familyIndex = VulkanDevice::QueueProperties::kBadIndex;
@@ -573,6 +638,10 @@ void VulkanFrameProcess::release()
         if (frame.frameSemaphore)
             vkDestroySemaphore(device, frame.frameSemaphore, nullptr);
         frame.frameSemaphore = nullptr;
+
+        for (VkSemaphore semaphore : frame.queueSemaphores)
+            vkDestroySemaphore(device, semaphore, nullptr);
+        frame.queueSemaphores.clear();
 
         for (auto& it : frame.threadContexts)
         {

@@ -51,6 +51,12 @@ public:
     // process. A handle becomes invalid when its frame slot is recycled.
     virtual FrameHandle                     endFrame() = 0;
 
+    // Makes command lists submitted to waitingQueue after this call wait on the GPU for
+    // everything previously submitted to signalingQueue, including work from earlier frames.
+    // Without this, work on different queues is unordered and may overlap. Call it while a
+    // frame has begun; it does not stall the CPU.
+    virtual ResultCode                      waitForQueue(CommandQueueType waitingQueue, CommandQueueType signalingQueue) = 0;
+
     // Waits for any fences in the process.
     virtual ResultCode                      waitForFences(Fence* fences, uint numFences) = 0;
 

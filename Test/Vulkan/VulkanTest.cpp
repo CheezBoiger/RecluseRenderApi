@@ -140,6 +140,24 @@ std::array<uint8_t, 3> mandelbrotReference(const MandelbrotView& view, U32 x, U3
     return color;
 }
 
+// Fraction of sampled RGBA8 pixels which agree with the CPU reference.
+float mandelbrotMatchingFraction(const std::vector<uint8_t>& pixels, const MandelbrotView& view, U32 width, U32 height)
+{
+    U32 samples = 0, matches = 0;
+    for (U32 y = 0; y < height; y += 4)
+        for (U32 x = 0; x < width; x += 4)
+        {
+            const auto expected = mandelbrotReference(view, x, y, width, height);
+            const uint8_t* pixel = &pixels[(y * width + x) * 4];
+            bool match = true;
+            for (U32 channel = 0; channel < 3; ++channel)
+                match = match && std::abs(int(pixel[channel]) - int(expected[channel])) <= 8;
+            matches += match;
+            ++samples;
+        }
+    return float(matches) / float(samples);
+}
+
 Resource::Description copyBufferDescription(U32 width, ResourceMemoryUsage memoryUsage)
 {
     Resource::Description description = {};
@@ -2788,20 +2806,7 @@ TEST_F(VulkanPipelineTest, ComputeMandelbrotZoomsInAndOut)
 
     auto matchingFraction = [&](const std::vector<uint8_t>& pixels, float depth)
     {
-        const MandelbrotView constants = mandelbrotViewAt(depth);
-        U32 samples = 0, matches = 0;
-        for (U32 y = 0; y < height; y += 4)
-            for (U32 x = 0; x < width; x += 4)
-            {
-                const auto expected = mandelbrotReference(constants, x, y, width, height);
-                const uint8_t* pixel = &pixels[(y * width + x) * 4];
-                bool match = true;
-                for (U32 channel = 0; channel < 3; ++channel)
-                    match = match && std::abs(int(pixel[channel]) - int(expected[channel])) <= 8;
-                matches += match;
-                ++samples;
-            }
-        return float(matches) / float(samples);
+        return mandelbrotMatchingFraction(pixels, mandelbrotViewAt(depth), width, height);
     };
 
     const auto initial = renderAndReadBack(0.0f);
@@ -2858,6 +2863,318 @@ TEST_F(VulkanPipelineTest, ComputeMandelbrotZoomsInAndOut)
 
     EXPECT_EQ(device->freeResource(image), RecluseResult_Ok);
     EXPECT_EQ(device->freeResource(readback), RecluseResult_Ok);
+    EXPECT_EQ(device->freeSampler(sampler), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(computePipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(presentPipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(computeLayout), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(presentLayout), RecluseResult_Ok);
+}
+
+// With a dedicated transfer family, the copy queue supports neither graphics nor shader stages.
+TEST_F(VulkanPipelineTest, CopyQueueTransitionsAndCopiesImage)
+{
+    if (!initializeDevice(false, false, true))
+        GTEST_SKIP() << "Vulkan validation is unavailable.";
+    const U32 size = 64, imageBytes = size * size * 4;
+    Resource::Description imageDescription = {};
+    imageDescription.type = ResourceType_Texture2D;
+    imageDescription.width = size;
+    imageDescription.height = size;
+    imageDescription.depthOrArraySize = 1;
+    imageDescription.format = ResourceFormat_R8G8B8A8_Unorm;
+    imageDescription.usage = static_cast<ResourceUsage>(ResourceUsage_ShaderResource | ResourceUsage_RenderTarget);
+    Resource* image = device->createResource(imageDescription);
+    ASSERT_NE(image, nullptr);
+    ResourceViewDescription view = {};
+    view.type = ResourceViewType_RenderTarget;
+    view.dimension = ResourceViewDimension_2D;
+    view.format = imageDescription.format;
+    view.texture.mipLevelCount = 1;
+    view.texture.arrayLayerCount = 1;
+    ResourceView target = image->asView(view);
+    ASSERT_NE(target, 0u);
+    Resource* readbacks[2] = {};
+    for (auto& readback : readbacks)
+    {
+        readback = device->createResource(copyBufferDescription(imageBytes, ResourceMemoryUsage_Readback));
+        ASSERT_NE(readback, nullptr);
+    }
+
+    FrameProcess::Description frameDescription = {};
+    frameDescription.maxFramesInFlight = 1;
+    frameDescription.numCommandListJobThreads = 1;
+    frameProcess = device->createFrameProcess(frameDescription);
+    ASSERT_NE(frameProcess, nullptr);
+
+    memory_arena arena(R_MB(32));
+    CommandList clear(arena, R_KB(64), R_KB(16));
+    CommandList copy(arena, R_KB(64), R_KB(16));
+    CommandList verify(arena, R_KB(64), R_KB(16));
+    auto submit = [&](CommandQueueType queue, CommandList& list)
+    {
+        CommandList* lists[] = { &list };
+        return frameProcess->submitCommandLists(queue, lists, 1);
+    };
+
+    frameProcess->beginFrame({});
+    float green[4] = { 0, 1, 0, 1 };
+    clear.begin();
+    clear.transition(image, ResourceState_RenderTarget);
+    clear.bindRenderTargets(&target, 1);
+    clear.clearRenderTarget(0, green, { 0, 0, float(size), float(size) });
+    clear.end();
+    ASSERT_EQ(submit(CommandQueueType_Graphics, clear), RecluseResult_Ok);
+
+    ASSERT_EQ(frameProcess->waitForQueue(CommandQueueType_Copy, CommandQueueType_Graphics), RecluseResult_Ok);
+    copy.begin();
+    copy.transition(image, ResourceState_CopySource);
+    copy.transition(readbacks[0], ResourceState_CopyDestination);
+    copy.copyResource(readbacks[0], image);
+    copy.transition(image, ResourceState_ShaderResource);
+    copy.end();
+    ASSERT_EQ(submit(CommandQueueType_Copy, copy), RecluseResult_Ok);
+
+    ASSERT_EQ(frameProcess->waitForQueue(CommandQueueType_Graphics, CommandQueueType_Copy), RecluseResult_Ok);
+    verify.begin();
+    verify.transition(image, ResourceState_CopySource);
+    verify.transition(readbacks[1], ResourceState_CopyDestination);
+    verify.copyResource(readbacks[1], image);
+    verify.end();
+    ASSERT_EQ(submit(CommandQueueType_Graphics, verify), RecluseResult_Ok);
+    ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+    ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+
+    for (Resource* readback : readbacks)
+    {
+        const auto pixels = readBack(readback, imageBytes);
+        ASSERT_EQ(pixels.size(), imageBytes);
+        for (U32 i = 0; i < imageBytes; i += 4)
+        {
+            ASSERT_EQ(pixels[i], 0);
+            ASSERT_EQ(pixels[i + 1], 255);
+        }
+    }
+    for (Resource* resource : { image, readbacks[0], readbacks[1] })
+        EXPECT_EQ(device->freeResource(resource), RecluseResult_Ok);
+}
+
+TEST_F(VulkanPipelineTest, AsyncComputeSynchronizesWithGraphicsQueue)
+{
+    if (!initializeDevice(false, false, true))
+        GTEST_SKIP() << "Vulkan validation is unavailable.";
+    auto windowDeleter = [](Window* window) { if (window) Window::destroy(window); };
+    std::unique_ptr<Window, decltype(windowDeleter)> window(
+        Window::create("Async compute Mandelbrot", 0, 0, 640, 480), windowDeleter);
+    if (!window) GTEST_SKIP() << "Window system is unavailable.";
+    window->setToCenter();
+    window->show();
+    Swapchain::Description swapchainDescription = {};
+    swapchainDescription.renderWidth = window->getWidth();
+    swapchainDescription.renderHeight = window->getHeight();
+    swapchainDescription.format = ResourceFormat_R8G8B8A8_Unorm;
+    swapchainDescription.numFrames = 2;
+    swapchainDescription.presentMode = Swapchain::PresentMode_VSync;
+    swapchainDescription.windowHandle = window->getNativeHandle();
+    auto swapchainDeleter = [this](Swapchain* swapchain) { if (swapchain) device->freeSwapchain(swapchain); };
+    std::unique_ptr<Swapchain, decltype(swapchainDeleter)> swapchain(device->createSwapchain(swapchainDescription), swapchainDeleter);
+    ASSERT_NE(swapchain, nullptr);
+    ASSERT_TRUE(swapchain->isValid());
+    const auto actual = swapchain->getDescription();
+    const uint32_t width = actual.renderWidth, height = actual.renderHeight;
+
+    DescriptorTableLayout computeEntries[] = {
+        { DescriptorType_ConstantBuffer, ResourceViewDimension_Buffer, 0, 0, 1 },
+        { DescriptorType_UnorderedAccess, ResourceViewDimension_2D, 0, 0, 1 }
+    };
+    DescriptorLayoutHandle computeLayout = device->createDescriptorLayout(computeEntries, 2);
+    ASSERT_TRUE(computeLayout.isValid());
+    PipelineDescription compute(PipelineType_Compute);
+    compute.layoutHandle = computeLayout;
+    compute.info.compute.cs = makeShaderDescription(mandelbrotShader, sizeof(mandelbrotShader));
+    Pipeline computePipeline = device->createPipeline(compute);
+    ASSERT_TRUE(computePipeline.isValid());
+
+    DescriptorTableLayout presentEntries[] = {
+        { DescriptorType_ShaderResource, ResourceViewDimension_2D, 0, 0, 1 },
+        { DescriptorType_Sampler, ResourceViewDimension_Unknown, 0, 0, 1 }
+    };
+    DescriptorLayoutHandle presentLayout = device->createDescriptorLayout(presentEntries, 2);
+    ASSERT_TRUE(presentLayout.isValid());
+    PipelineDescription present(PipelineType_Graphics);
+    present.layoutHandle = presentLayout;
+    present.info.graphics.vs = makeShaderDescription(descriptorDrawVertexShader, sizeof(descriptorDrawVertexShader));
+    present.info.graphics.ps = makeShaderDescription(rayBoxPresentShader, sizeof(rayBoxPresentShader));
+    present.info.graphics.numColorAttachments = 1;
+    present.info.graphics.colorAttachmentFormats[0] = actual.format;
+    present.info.graphics.topology = Topology_TriangleList;
+    Pipeline presentPipeline = device->createPipeline(present);
+    ASSERT_TRUE(presentPipeline.isValid());
+
+    // One image per frame in flight.
+    Resource::Description imageDescription = {};
+    imageDescription.type = ResourceType_Texture2D;
+    imageDescription.width = width;
+    imageDescription.height = height;
+    imageDescription.depthOrArraySize = 1;
+    imageDescription.format = ResourceFormat_R8G8B8A8_Unorm;
+    imageDescription.usage = static_cast<ResourceUsage>(
+        ResourceUsage_UnorderedAccess | ResourceUsage_ShaderResource | ResourceUsage_RenderTarget);
+    ResourceViewDescription view = {};
+    view.dimension = ResourceViewDimension_2D;
+    view.format = imageDescription.format;
+    view.texture.mipLevelCount = 1;
+    view.texture.arrayLayerCount = 1;
+    Resource* images[2] = {};
+    ResourceView storageViews[2] = {}, sampledViews[2] = {}, targetViews[2] = {};
+    for (U32 slot = 0; slot < 2; ++slot)
+    {
+        images[slot] = device->createResource(imageDescription);
+        ASSERT_NE(images[slot], nullptr);
+        view.type = ResourceViewType_UnorderedAccess;
+        storageViews[slot] = images[slot]->asView(view);
+        view.type = ResourceViewType_ShaderResource;
+        sampledViews[slot] = images[slot]->asView(view);
+        view.type = ResourceViewType_RenderTarget;
+        targetViews[slot] = images[slot]->asView(view);
+        ASSERT_NE(storageViews[slot], 0u);
+        ASSERT_NE(sampledViews[slot], 0u);
+        ASSERT_NE(targetViews[slot], 0u);
+    }
+    const float depths[] = { 0.0f, 0.5f, 1.0f };
+    const U32 imageBytes = width * height * 4;
+    Resource* readbacks[3] = {};
+    for (auto& readback : readbacks)
+    {
+        readback = device->createResource(copyBufferDescription(imageBytes, ResourceMemoryUsage_Readback));
+        ASSERT_NE(readback, nullptr);
+    }
+    SamplerId sampler = device->createSampler({});
+    ASSERT_NE(sampler, 0u);
+
+    FrameProcess::Description frameDescription = {};
+    frameDescription.maxFramesInFlight = 2;
+    frameDescription.numCommandListJobThreads = 2;
+    frameProcess = device->createFrameProcess(frameDescription);
+    ASSERT_NE(frameProcess, nullptr);
+    EXPECT_EQ(frameProcess->waitForQueue(CommandQueueType_Graphics, CommandQueueType_Compute), RecluseResult_Failed)
+        << "Queue waits need an active frame.";
+
+    auto recordMandelbrot = [&](CommandList& list, U32 slot, float depth)
+    {
+        const MandelbrotView constants = mandelbrotViewAt(depth);
+        ResourceView table[] = { list.allocateConstantBuffer(&constants, sizeof(constants)), storageViews[slot] };
+        list.transition(images[slot], ResourceState_UnorderedAccess);
+        list.bindPipeline(computePipeline);
+        list.bindResourceTable(table, sizeof(table));
+        list.dispatch((width + 7) / 8, (height + 7) / 8, 1);
+    };
+
+    auto submit = [&](CommandQueueType queue, CommandList& list)
+    {
+        CommandList* lists[] = { &list };
+        return frameProcess->submitCommandLists(queue, lists, 1);
+    };
+
+    // Pass one image back and forth between the queues, with no CPU waits in between:
+    // graphics clears it, async compute draws over it, and graphics copies the result out.
+    memory_arena arena(R_MB(32));
+    {
+        std::vector<std::unique_ptr<CommandList>> lists;
+        auto beginList = [&]() -> CommandList&
+        {
+            lists.emplace_back(new CommandList(arena, R_KB(64), R_KB(16)));
+            lists.back()->begin();
+            return *lists.back();
+        };
+        frameProcess->beginFrame({});
+        EXPECT_EQ(frameProcess->waitForQueue(static_cast<CommandQueueType>(99), CommandQueueType_Compute), RecluseResult_InvalidArgs);
+        for (U32 i = 0; i < 3; ++i)
+        {
+            CommandList& clear = beginList();
+            float red[4] = { 1, 0, 0, 1 };
+            clear.transition(images[0], ResourceState_RenderTarget);
+            clear.bindRenderTargets(&targetViews[0], 1);
+            clear.clearRenderTarget(0, red, { 0, 0, float(width), float(height) });
+            clear.end();
+            ASSERT_EQ(submit(CommandQueueType_Graphics, clear), RecluseResult_Ok);
+
+            ASSERT_EQ(frameProcess->waitForQueue(CommandQueueType_Compute, CommandQueueType_Graphics), RecluseResult_Ok);
+            CommandList& draw = beginList();
+            recordMandelbrot(draw, 0, depths[i]);
+            draw.end();
+            ASSERT_EQ(submit(CommandQueueType_Compute, draw), RecluseResult_Ok);
+
+            ASSERT_EQ(frameProcess->waitForQueue(CommandQueueType_Graphics, CommandQueueType_Compute), RecluseResult_Ok);
+            CommandList& copy = beginList();
+            copy.transition(images[0], ResourceState_CopySource);
+            copy.transition(readbacks[i], ResourceState_CopyDestination);
+            copy.copyResource(readbacks[i], images[0]);
+            copy.end();
+            ASSERT_EQ(submit(CommandQueueType_Graphics, copy), RecluseResult_Ok);
+        }
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+    }
+    for (U32 i = 0; i < 3; ++i)
+    {
+        const auto pixels = readBack(readbacks[i], imageBytes);
+        ASSERT_EQ(pixels.size(), imageBytes);
+        EXPECT_GT(mandelbrotMatchingFraction(pixels, mandelbrotViewAt(depths[i]), width, height), 0.98f)
+            << "Graphics did not see the async compute result of round trip " << i;
+    }
+
+    // Animate with two frames in flight, synchronizing only on the GPU.
+    CommandList computeLists[2] = { CommandList(arena, R_KB(64), R_KB(16)), CommandList(arena, R_KB(64), R_KB(16)) };
+    CommandList graphicsLists[2] = { CommandList(arena, R_KB(64), R_KB(16)), CommandList(arena, R_KB(64), R_KB(16)) };
+    const auto start = std::chrono::steady_clock::now();
+    uint frames = 0;
+    float elapsed = 0.0f;
+    while (elapsed < 3.0f && !window->shouldClose())
+    {
+        pollEvents();
+        elapsed = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+        if (window->isMinimized()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
+        const U32 slot = frames % 2;
+        FrameProcess::FrameDescription frame = {};
+        frame.swapchain = swapchain.get();
+        frameProcess->beginFrame(frame);
+
+        CommandList& computeList = computeLists[slot];
+        computeList.reset();
+        computeList.begin();
+        recordMandelbrot(computeList, slot, std::min(elapsed / 3.0f, 1.0f));
+        computeList.end();
+        ASSERT_EQ(submit(CommandQueueType_Compute, computeList), RecluseResult_Ok);
+        ASSERT_EQ(frameProcess->waitForQueue(CommandQueueType_Graphics, CommandQueueType_Compute), RecluseResult_Ok);
+
+        Resource* backbuffer = swapchain->currentBackbuffer();
+        view.type = ResourceViewType_RenderTarget;
+        view.format = actual.format;
+        ResourceView target = backbuffer->asView(view);
+        ASSERT_NE(target, 0u);
+        CommandList& list = graphicsLists[slot];
+        list.reset();
+        list.begin();
+        list.transition(images[slot], ResourceState_ShaderResource);
+        list.transition(backbuffer, ResourceState_RenderTarget);
+        list.bindRenderTargets(&target, 1);
+        list.setViewport({0, 0, float(width), float(height), 0, 1});
+        list.setScissor({0, 0, float(width), float(height)});
+        list.bindPipeline(presentPipeline);
+        list.bindResourceTable(&sampledViews[slot], sizeof(sampledViews[slot]));
+        list.bindSamplerTable(&sampler, sizeof(sampler));
+        list.drawInstanced(3, 1, 0, 0);
+        list.transition(backbuffer, ResourceState_Present);
+        list.end();
+        ASSERT_EQ(submit(CommandQueueType_Graphics, list), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ++frames;
+    }
+    EXPECT_GT(frames, 2u);
+    ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+
+    for (Resource* resource : { images[0], images[1], readbacks[0], readbacks[1], readbacks[2] })
+        EXPECT_EQ(device->freeResource(resource), RecluseResult_Ok);
     EXPECT_EQ(device->freeSampler(sampler), RecluseResult_Ok);
     EXPECT_EQ(device->freePipeline(computePipeline), RecluseResult_Ok);
     EXPECT_EQ(device->freePipeline(presentPipeline), RecluseResult_Ok);

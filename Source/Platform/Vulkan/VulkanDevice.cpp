@@ -1222,8 +1222,48 @@ ResultCode VulkanDevice::processFrame(FrameHandle frame)
                 break;
             }
             case VulkanFrameProcess::SubmitType_Sync:
+            {
+                SequentialBufferReader reader(address);
+                const CommandQueueType signalingQueue   = static_cast<CommandQueueType>(*reader.consume<uint>());
+                reader.consume<uint>();
+                reader.consume<uint>();
+                const CommandQueueType waitingQueue     = *reader.consume<CommandQueueType>();
+                const VkSemaphore* semaphore            = reinterpret_cast<const VkSemaphore*>(*reader.consume<UPtr>());
+                const VkFence fence                     = *reader.consume<VkFence>();
+
+                // The signal covers all earlier work on its queue, and the wait all later work on its own,
+                // so neither needs command buffers.
+                VkSubmitInfo signalInfo         = { };
+                signalInfo.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                signalInfo.signalSemaphoreCount = 1;
+                signalInfo.pSignalSemaphores    = semaphore;
+                const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                VkSubmitInfo waitInfo           = { };
+                waitInfo.sType                  = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                waitInfo.waitSemaphoreCount     = 1;
+                waitInfo.pWaitSemaphores        = semaphore;
+                waitInfo.pWaitDstStageMask      = &waitStage;
+
+                VkResult result = VK_SUCCESS;
+                {
+                    std::lock_guard<std::mutex> lock(m_queueMutex);
+                    result = vkQueueSubmit(queryQueue(signalingQueue), 1, &signalInfo, VK_NULL_HANDLE);
+                    if (result == VK_SUCCESS)
+                        result = vkQueueSubmit(queryQueue(waitingQueue), 1, &waitInfo, fence);
+                }
+                if (result != VK_SUCCESS)
+                {
+                    R_ERROR("Vulkan", "Queue synchronization failed (VkResult %d).", result);
+                    invalidateSubmissionState();
+                    return RecluseResult_Failed;
+                }
+                stream->submittedFences.push_back(fence);
+                address += reader.bytesRead();
+                break;
+            }
             default:
-                address += 8;
+                R_ERROR("Vulkan", "Unknown packet in the frame stream.");
+                return RecluseResult_Failed;
         }
     }
     return RecluseResult_Ok;

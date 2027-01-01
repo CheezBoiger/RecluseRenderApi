@@ -278,6 +278,21 @@ Regenerate its shader array from the test shader directory:
 glslc "--target-env=vulkan1.2" -mfmt=c Mandelbrot.comp -o MandelbrotComp.inc
 ```
 
+## Async compute
+
+Work submitted with `CommandQueueType_Compute` may run in parallel with graphics
+work. Queues are not synchronized implicitly. Call
+`FrameProcess::waitForQueue(waitingQueue, signalingQueue)` between `beginFrame` and
+`endFrame` to make command lists submitted to `waitingQueue` after the call wait, on
+the GPU, for command lists submitted to `signalingQueue` before it. This is needed
+in each direction in which a resource passes between queues. On a compute-only
+queue, barriers drop graphics pipeline stages; the queue wait covers the
+dependency on that work. Swapchain images should only be used on the graphics queue.
+
+`VulkanPipelineTest.AsyncComputeSynchronizesWithGraphicsQueue` passes an image from
+graphics to compute and back three times in one frame, verifies the results by
+readback, then animates with two frames in flight and no CPU waits.
+
 For independently owned immutable tables, create a `PersistentResourceTable`
 or `PersistentSamplerTable` from a layout handle and the ordered entries, then
 pass the handle to the matching command-list bind overload. Creation copies the

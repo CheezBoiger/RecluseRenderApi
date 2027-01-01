@@ -79,9 +79,9 @@ static VulkanDevice::QueueIndices obtainQueueIndicesData(VkQueueFamilyProperties
        
         if (types[i] == CommandQueueType_Copy)
         {
-            queryFunc(indices.copy, true, [] (VkQueueFlags flags) -> Bool { return (flags & VK_QUEUE_TRANSFER_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT) && !(flags && VK_QUEUE_COMPUTE_BIT); });
+            queryFunc(indices.copy, true, [] (VkQueueFlags flags) -> Bool { return (flags & VK_QUEUE_TRANSFER_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT) && !(flags & VK_QUEUE_COMPUTE_BIT); });
             if (indices.copy.familyIndex == VulkanDevice::QueueProperties::kBadIndex)
-                queryFunc(indices.copy, true, [] (VkQueueFlags flags) -> Bool { return (flags & VK_QUEUE_TRANSFER_BIT) && !(flags && VK_QUEUE_COMPUTE_BIT); });
+                queryFunc(indices.copy, true, [] (VkQueueFlags flags) -> Bool { return (flags & VK_QUEUE_TRANSFER_BIT) && !(flags & VK_QUEUE_COMPUTE_BIT); });
             // If still nothing, try finally for anything with transfer.
             if (indices.copy.familyIndex == VulkanDevice::QueueProperties::kBadIndex)
                 queryFunc(indices.copy, true, [] (VkQueueFlags flags) -> Bool { return flags & VK_QUEUE_TRANSFER_BIT; });
