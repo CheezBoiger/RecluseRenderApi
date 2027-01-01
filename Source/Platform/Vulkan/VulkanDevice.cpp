@@ -228,12 +228,13 @@ void VulkanDevice::release()
         for (VulkanAccelerationStructure* structure : m_accelerationStructures)
             delete structure;
         m_accelerationStructures.clear();
-        m_allocator.release();
         for (const auto& sampler : m_samplers)
             vkDestroySampler(m_device, sampler.second, nullptr);
         m_samplers.clear();
     }
-    m_pipelineSystem.release(m_device);
+    m_pipelineSystem.release(m_device, m_allocator);
+    if (m_device)
+        m_allocator.release();
     m_descriptorSetLayoutSystem.release(m_device);
     m_descriptorLayouts.clear();
     if (m_device)
@@ -978,7 +979,7 @@ Pipeline VulkanDevice::createPipeline(const PipelineDescription& description)
     desc.entries = layouts;
     desc.numEntries = static_cast<uint>(tables);
 
-    PipelineId id = m_pipelineSystem.createPipeline(m_device, m_adapter->get(), desc, description.allowCaching);
+    PipelineId id = m_pipelineSystem.createPipeline(m_device, m_adapter->get(), m_allocator, desc, description.allowCaching);
     Pipeline pipeline(id);
     return pipeline;
 }
@@ -1035,7 +1036,7 @@ ResultCode VulkanDevice::freePipeline(Pipeline pipeline)
 {
     if (!pipeline.isValid())
         return RecluseResult_InvalidArgs;
-    return m_pipelineSystem.destroyPipeline(m_device, pipeline.getId()) ? RecluseResult_Ok : RecluseResult_NotFound;
+    return m_pipelineSystem.destroyPipeline(m_device, m_allocator, pipeline.getId()) ? RecluseResult_Ok : RecluseResult_NotFound;
 }
 
 Fence VulkanDevice::createFence()

@@ -9,6 +9,7 @@
 
 #include "VulkanDescriptorPool.hpp"
 #include "VulkanCommon.hpp"
+#include "VulkanAllocator.hpp"
 
 #include <unordered_map>
 #include <map>
@@ -78,17 +79,16 @@ struct PipelineData
     PipelineType type = PipelineType_Graphics;
     bool hasTaskShader = false;
     VkBuffer shaderTable = VK_NULL_HANDLE;
-    VkDeviceMemory shaderTableMemory = VK_NULL_HANDLE;
+    Allocation shaderTableMemory;
     VkStridedDeviceAddressRegionKHR raygen = {}, miss = {}, hit = {};
 
     PipelineData(VkPipeline p = VK_NULL_HANDLE, PipelineLayout* l = nullptr, PipelineLayout::Id lid = {})
         : pipeline(p), layout(l), layoutId(lid) {}
 
-    void release(VkDevice device) {
+    void release(VkDevice device, VulkanAllocator& allocator) {
         if (shaderTable) vkDestroyBuffer(device, shaderTable, nullptr);
-        if (shaderTableMemory) vkFreeMemory(device, shaderTableMemory, nullptr);
         shaderTable = VK_NULL_HANDLE;
-        shaderTableMemory = VK_NULL_HANDLE;
+        allocator.free(shaderTableMemory);
         if (pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(device, pipeline, nullptr);
             pipeline = VK_NULL_HANDLE;
@@ -139,10 +139,10 @@ public:
     PipelineSystem(PipelineSystem&& other) noexcept;
     PipelineSystem& operator=(PipelineSystem&& other) noexcept;
 
-    void        release(VkDevice device);
+    void        release(VkDevice device, VulkanAllocator& allocator);
 
-    PipelineId  createPipeline(VkDevice device, VkPhysicalDevice physicalDevice, const Description& desc, Bool cache);
-    Bool        destroyPipeline(VkDevice device, PipelineId id);
+    PipelineId  createPipeline(VkDevice device, VkPhysicalDevice physicalDevice, VulkanAllocator& allocator, const Description& desc, Bool cache);
+    Bool        destroyPipeline(VkDevice device, VulkanAllocator& allocator, PipelineId id);
 
     ResultCode  cachePipeline(PipelineId id, Pipeline::StreamChunk* chunk);
     ResultCode  uncachePipeline(PipelineId id, Pipeline::StreamChunk* chunk);

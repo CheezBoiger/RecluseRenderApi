@@ -72,11 +72,11 @@ PipelineSystem& PipelineSystem::operator=(PipelineSystem&& other) noexcept
     return *this;
 }
 
-void PipelineSystem::release(VkDevice device)
+void PipelineSystem::release(VkDevice device, VulkanAllocator& allocator)
 {
     for (auto& it : m_pipelines)
     {
-        it.second.release(device);
+        it.second.release(device, allocator);
     }
     m_pipelines.clear();
 
@@ -93,13 +93,13 @@ void PipelineSystem::release(VkDevice device)
     }
 }
 
-Bool PipelineSystem::destroyPipeline(VkDevice device, PipelineId id)
+Bool PipelineSystem::destroyPipeline(VkDevice device, VulkanAllocator& allocator, PipelineId id)
 {
     auto it = m_pipelines.find(id);
     if (it != m_pipelines.end())
     {
         PipelineLayout::Id id = it->second.layoutId;
-        it->second.release(device);
+        it->second.release(device, allocator);
         m_pipelines.erase(it);
         R_VERBOSE(R_VULKAN_CHANNEL_NAME, "Freed pipeline.");
         if (m_pipelineLayouts[id].release() == 0)
@@ -113,7 +113,7 @@ Bool PipelineSystem::destroyPipeline(VkDevice device, PipelineId id)
     return false;
 }
 
-static bool createRayShaderTable(VkDevice device, VkPhysicalDevice physical, const PipelineDescription::Data& desc, PipelineData& data)
+static bool createRayShaderTable(VkDevice device, VkPhysicalDevice physical, VulkanAllocator& allocator, const PipelineDescription::Data& desc, PipelineData& data)
 {
     const auto getHandles = reinterpret_cast<PFN_vkGetRayTracingShaderGroupHandlesKHR>(vkGetDeviceProcAddr(device, "vkGetRayTracingShaderGroupHandlesKHR"));
     const auto getAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddressKHR>(vkGetDeviceProcAddr(device, "vkGetBufferDeviceAddressKHR"));
@@ -153,43 +153,26 @@ static bool createRayShaderTable(VkDevice device, VkPhysicalDevice physical, con
         buffer.pQueueFamilyIndices = computeFamilies.data();
     }
     if (vkCreateBuffer(device, &buffer, nullptr, &data.shaderTable) != VK_SUCCESS) return false;
-    VkMemoryRequirements requirements = {};
-    vkGetBufferMemoryRequirements(device, data.shaderTable, &requirements);
-    VkPhysicalDeviceMemoryProperties memory = {};
-    vkGetPhysicalDeviceMemoryProperties(physical, &memory);
-    uint32_t memoryType = memory.memoryTypeCount;
-    for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+    const VkResult allocationResult = allocator.allocateBuffer(data.shaderTable, ResourceMemoryUsage_Dynamic, data.shaderTableMemory, true);
+    if (allocationResult != VK_SUCCESS)
     {
-        const VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        if ((requirements.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & required) == required)
-        {
-            memoryType = i;
-            break;
-        }
+        R_ERROR("Vulkan", "Failed to allocate shader binding table memory (VkResult %d).", allocationResult);
+        return false;
     }
-    if (memoryType == memory.memoryTypeCount) return false;
-    VkMemoryAllocateFlagsInfo flags = {};
-    flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
-    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-    VkMemoryAllocateInfo allocation = {};
-    allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    allocation.pNext = &flags;
-    allocation.allocationSize = requirements.size;
-    allocation.memoryTypeIndex = memoryType;
-    if (vkAllocateMemory(device, &allocation, nullptr, &data.shaderTableMemory) != VK_SUCCESS ||
-        vkBindBufferMemory(device, data.shaderTable, data.shaderTableMemory, 0) != VK_SUCCESS) return false;
+    if (!data.shaderTableMemory.mappedData)
+    {
+        R_ERROR("Vulkan", "Shader binding table memory is not mapped.");
+        return false;
+    }
     VkBufferDeviceAddressInfo addressInfo = {};
     addressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
     addressInfo.buffer = data.shaderTable;
     const VkDeviceAddress address = getAddress(device, &addressInfo);
     if (!address) return false;
     const VkDeviceSize offset = (alignment - address % alignment) % alignment;
-    void* mapped = nullptr;
-    if (vkMapMemory(device, data.shaderTableMemory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) return false;
     for (uint32_t i = 0; i < count; ++i)
-        std::memcpy(static_cast<unsigned char*>(mapped) + offset + i * spacing,
+        std::memcpy(static_cast<unsigned char*>(data.shaderTableMemory.mappedData) + offset + i * spacing,
             handles.data() + size_t(i) * rayProperties.shaderGroupHandleSize, rayProperties.shaderGroupHandleSize);
-    vkUnmapMemory(device, data.shaderTableMemory);
     uint32_t index = 0;
     data.raygen = {address + offset + spacing * index++, stride, stride};
     if (hasMiss) data.miss = {address + offset + spacing * index++, stride, stride};
@@ -197,7 +180,7 @@ static bool createRayShaderTable(VkDevice device, VkPhysicalDevice physical, con
     return true;
 }
 
-PipelineId PipelineSystem::createPipeline(VkDevice device, VkPhysicalDevice physicalDevice, const Description& description, Bool cache)
+PipelineId PipelineSystem::createPipeline(VkDevice device, VkPhysicalDevice physicalDevice, VulkanAllocator& allocator, const Description& description, Bool cache)
 {
     PipelineId id(~PipelineId(0));
     PipelineLayout::Id pipelineLayoutId;
@@ -261,10 +244,10 @@ PipelineId PipelineSystem::createPipeline(VkDevice device, VkPhysicalDevice phys
     pipelineData.layoutId = pipelineLayoutId;
     pipelineData.layout = layout;
     if (pipeline && pipelineData.type == PipelineType_RayTrace &&
-        !createRayShaderTable(device, physicalDevice, description.pipelineDesc->info, pipelineData))
+        !createRayShaderTable(device, physicalDevice, allocator, description.pipelineDesc->info, pipelineData))
     {
         R_ERROR("Vulkan", "Failed to create ray tracing shader binding table.");
-        pipelineData.release(device);
+        pipelineData.release(device, allocator);
         pipeline = VK_NULL_HANDLE;
     }
     if (pipeline)

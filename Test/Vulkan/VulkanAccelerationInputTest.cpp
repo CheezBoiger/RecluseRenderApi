@@ -136,6 +136,42 @@ TEST_F(VulkanAccelerationInputTest, RequiresRayTracingToBeEnabled)
     EXPECT_FALSE(device->createDescriptorLayout(&entry, 1).isValid());
 }
 
+TEST_F(VulkanAccelerationInputTest, ShaderTablesUseAllocatorAndReleaseWithPipelines)
+{
+    if (!initialize(true))
+        GTEST_SKIP() << "A Vulkan device with ray tracing and validation is unavailable.";
+
+    DescriptorTableLayout entries[] = {
+        {DescriptorType_ShaderResource, ResourceViewDimension_RayTraceAccelerationStructure, 0, 0, 1},
+        {DescriptorType_UnorderedAccess, ResourceViewDimension_Buffer, 0, 0, 1}
+    };
+    DescriptorLayoutHandle layout = device->createDescriptorLayout(entries, 2);
+    ASSERT_TRUE(layout.isValid());
+    PipelineDescription description(PipelineType_RayTrace);
+    description.allowCaching = false;
+    description.layoutHandle = layout;
+    description.info.raytrace.raygen = shader(raygen, sizeof(raygen));
+    description.info.raytrace.miss = shader(miss, sizeof(miss));
+    description.info.raytrace.closesthit = shader(closestHit, sizeof(closestHit));
+    description.info.raytrace.maxRecursionDepth = 1;
+
+    auto* native = static_cast<Vulkan::VulkanDevice*>(device);
+    const auto before = native->getMemoryStatistics();
+    Pipeline first = device->createPipeline(description);
+    ASSERT_TRUE(first.isValid());
+    Pipeline second = device->createPipeline(description);
+    ASSERT_TRUE(second.isValid());
+    const auto allocated = native->getMemoryStatistics();
+    EXPECT_EQ(allocated.suballocationCount + allocated.dedicatedCount,
+        before.suballocationCount + before.dedicatedCount + 2);
+
+    EXPECT_EQ(device->freePipeline(first), RecluseResult_Ok);
+    const auto afterFree = native->getMemoryStatistics();
+    EXPECT_EQ(afterFree.suballocationCount + afterFree.dedicatedCount,
+        before.suballocationCount + before.dedicatedCount + 1);
+    // Leave the second pipeline alive to exercise device shutdown ordering under validation.
+}
+
 TEST_F(VulkanAccelerationInputTest, DeviceAddressesUseCompatibleMemoryForBothAllocationPaths)
 {
     if (!initialize(true))

@@ -3874,6 +3874,8 @@ TEST_F(VulkanPipelineTest, CreateRayTracingPipeline)
     description.info.raytrace.closesthit = makeShaderDescription(VulkanTestShaders::closesthit, sizeof(VulkanTestShaders::closesthit));
     description.info.raytrace.maxRecursionDepth = 1;
 
+    Pipeline firstPipeline = device->createPipeline(description);
+    ASSERT_TRUE(firstPipeline.isValid());
     Pipeline pipeline = device->createPipeline(description);
     ASSERT_TRUE(pipeline.isValid());
     EXPECT_NE(pipeline.getId(), 0u);
@@ -3894,6 +3896,7 @@ TEST_F(VulkanPipelineTest, CreateRayTracingPipeline)
     ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
     ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
     EXPECT_EQ(device->freePipeline(pipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(firstPipeline), RecluseResult_Ok);
 }
 
 TEST_F(VulkanPipelineTest, RejectsInvalidRayDispatch)
