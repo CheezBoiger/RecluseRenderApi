@@ -412,8 +412,17 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
     const Bool supportsDynamicRendering = findSupportDeviceExtension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size());
     const Bool supportsRayTracingPipeline = findSupportDeviceExtension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size());
 
-    if (description.enableRayTracing && !supportsRayTracingPipeline)
+    if (description.enableRayTracing &&
+        (!supportsRayTracingPipeline ||
+         !findSupportDeviceExtension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size()) ||
+         !findSupportDeviceExtension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size()) ||
+         !findSupportDeviceExtension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size()) ||
+         !findSupportDeviceExtension(VK_KHR_SPIRV_1_4_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size()) ||
+         !findSupportDeviceExtension(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size())))
+    {
+        R_ERROR("Vulkan", "A required ray tracing device extension is unavailable.");
         return nullptr;
+    }
     if (description.enableMeshShaders &&
         !findSupportDeviceExtension(VK_EXT_MESH_SHADER_EXTENSION_NAME, requestedExtensions.data(), requestedExtensions.size()))
         return nullptr;
@@ -508,7 +517,8 @@ Device* VulkanAdapter::createDevice(const Device::Description& description)
         g_deviceMap[this].emplace(
             std::piecewise_construct,
             std::forward_as_tuple(device),
-            std::forward_as_tuple(this, device, indices, description.enablePipelineCaching, description.pipelineCacheFilePath));
+            std::forward_as_tuple(this, device, indices, description.enablePipelineCaching,
+                description.pipelineCacheFilePath, description.enableRayTracing));
         return &g_deviceMap[this][device];
     }
     

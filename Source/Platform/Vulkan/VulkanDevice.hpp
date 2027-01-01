@@ -7,6 +7,7 @@
 #include "VulkanSwapchain.hpp"
 #include "VulkanResource.hpp"
 #include "VulkanAllocator.hpp"
+#include "VulkanAccelerationStructure.hpp"
 #include "VulkanPipeline.hpp"
 #include "VulkanDescriptorPool.hpp"
 
@@ -50,7 +51,8 @@ public:
         VkDevice device = VK_NULL_HANDLE, 
         const QueueIndices& indices = { }, 
         Bool enablePipelineCaching = false, 
-        const char* pipelineCacheFilePath = nullptr);
+        const char* pipelineCacheFilePath = nullptr,
+        Bool enableRayTracing = false);
 
     ~VulkanDevice();
 
@@ -62,6 +64,8 @@ public:
 
     virtual Resource*       createResource(const Resource::Description& description, 
         void* pInitialData, uint initialSizeBytes) override;
+    AccelerationStructure* createAccelerationStructure(const AccelerationStructureDescription& description) override;
+    ResultCode freeAccelerationStructure(AccelerationStructure* accelerationStructure) override;
     virtual Pipeline        createPipeline(const PipelineDescription& description) override;
     virtual DescriptorLayoutHandle createDescriptorLayout(const DescriptorTableLayout* entries, uint count) override;
     virtual ResultCode      freeDescriptorLayout(DescriptorLayoutHandle layout) override;
@@ -123,6 +127,7 @@ public:
     // Freed resources are still found while encoding a frame that was begun before they were freed.
     const Descriptor*       findResourceView(ResourceView view, U64 frameSerial = ~0ull) const;
     bool                    ownsResource(Resource* resource, U64 frameSerial = ~0ull) const;
+    VulkanAccelerationStructure* findAccelerationStructure(AccelerationStructure* structure) const;
     bool getPersistentResourceTable(PersistentResourceTable table, const PipelineLayout& layout, std::vector<ResourceView>& views) const;
     bool getPersistentSamplerTable(PersistentSamplerTable table, const PipelineLayout& layout, std::vector<SamplerId>& samplers) const;
     struct PersistentDescriptorAllocation {
@@ -141,6 +146,7 @@ private:
     std::mutex              m_queueMutex;   // Queues require external synchronization.
     VkDevice                m_device;
     VulkanAdapter*          m_adapter;
+    Bool                    m_enableRayTracing;
 
     // Individual FamilyInfo Maps.
     QueueIndices            m_queueIndices;
@@ -152,6 +158,7 @@ private:
 
     std::map<VkSurfaceKHR, VulkanSwapchain>         m_swapchainMap;
     std::unordered_set<Resource*>                   m_resourceMap;
+    std::unordered_set<VulkanAccelerationStructure*> m_accelerationStructures;
 
     struct RetiredResource {
         U64         serial;     // Last frame which may reference the resource.

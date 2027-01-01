@@ -3,9 +3,22 @@
 
 #include "Shared/CommandOps.hpp"
 #include "Shared/ResourceState.hpp"
+#include <Recluse/Messaging.hpp>
 
 namespace Recluse {
 namespace RenderApi {
+
+AccelerationStructure* Device::createAccelerationStructure(const AccelerationStructureDescription&)
+{
+    R_ERROR("RenderApi", "Acceleration structures are not supported by this backend.");
+    return nullptr;
+}
+
+ResultCode Device::freeAccelerationStructure(AccelerationStructure*)
+{
+    R_ERROR("RenderApi", "Acceleration structures are not supported by this backend.");
+    return RecluseResult_NoImpl;
+}
 
 ResultCode FrameProcess::submitCommandLists(CommandQueueType type, CommandList** lists, uint numCommandLists)
 {

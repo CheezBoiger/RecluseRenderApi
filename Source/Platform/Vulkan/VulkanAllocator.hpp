@@ -22,6 +22,7 @@ class HeapInstance;
 enum MemoryTiling
 {
     MemoryTiling_Linear,
+    MemoryTiling_LinearDeviceAddress,
     MemoryTiling_Optimal,
     MemoryTiling_Count,
 };
@@ -89,7 +90,8 @@ public:
     void                release();
 
     // Allocate memory for the object, and bind it.
-    VkResult            allocateBuffer(VkBuffer buffer, ResourceMemoryUsage usage, Allocation& output);
+    VkResult            allocateBuffer(VkBuffer buffer, ResourceMemoryUsage usage, Allocation& output,
+                            bool deviceAddress = false);
     VkResult            allocateImage(VkImage image, ResourceMemoryUsage usage, Allocation& output);
 
     // The object bound to the allocation must already be destroyed.

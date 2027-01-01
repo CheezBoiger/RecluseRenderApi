@@ -51,7 +51,8 @@ bool matchesTableLayout(const std::vector<DescriptorTableLayout>& entries, const
 }
 
 bool buildDescriptorBindings(const DescriptorTableLayout* entries, size_t count,
-    const VkPhysicalDeviceLimits& limits, std::vector<std::vector<VkDescriptorSetLayoutBinding>>& sets)
+    const VkPhysicalDeviceLimits& limits, const VkPhysicalDeviceAccelerationStructurePropertiesKHR* asLimits,
+    std::vector<std::vector<VkDescriptorSetLayoutBinding>>& sets)
 {
     if (count && !entries)
         return false;
@@ -62,6 +63,7 @@ bool buildDescriptorBindings(const DescriptorTableLayout* entries, size_t count,
     U64 storageBuffers = 0;
     U64 sampledImages = 0;
     U64 storageImages = 0;
+    U64 accelerationStructures = 0;
     for (size_t i = 0; i < count; ++i)
     {
         const DescriptorTableLayout& entry = entries[i];
@@ -71,12 +73,15 @@ bool buildDescriptorBindings(const DescriptorTableLayout* entries, size_t count,
         const bool image = entry.dimension >= ResourceViewDimension_1D &&
             entry.dimension <= ResourceViewDimension_CubeArray;
         const bool buffer = entry.dimension == ResourceViewDimension_Buffer;
+        const bool accelerationStructure = entry.dimension == ResourceViewDimension_RayTraceAccelerationStructure;
         switch (entry.type)
         {
             case DescriptorType_ConstantBuffer:
                 if (!buffer) return false;
                 break;
             case DescriptorType_ShaderResource:
+                if (!buffer && !image && !(accelerationStructure && asLimits)) return false;
+                break;
             case DescriptorType_UnorderedAccess:
                 if (!buffer && !image) return false;
                 break;
@@ -110,11 +115,15 @@ bool buildDescriptorBindings(const DescriptorTableLayout* entries, size_t count,
             case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: storageBuffers += entry.numDescriptors; break;
             case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: sampledImages += entry.numDescriptors; break;
             case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: storageImages += entry.numDescriptors; break;
+            case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: accelerationStructures += entry.numDescriptors; break;
             default: break;
         }
         sets[entry.space].push_back(binding);
     }
-    return uniformBuffers <= limits.maxPerStageDescriptorUniformBuffers &&
+    return (!accelerationStructures || (asLimits &&
+            accelerationStructures <= asLimits->maxPerStageDescriptorAccelerationStructures &&
+            accelerationStructures <= asLimits->maxDescriptorSetAccelerationStructures)) &&
+        uniformBuffers <= limits.maxPerStageDescriptorUniformBuffers &&
         uniformBuffers <= limits.maxDescriptorSetUniformBuffers &&
         storageBuffers <= limits.maxPerStageDescriptorStorageBuffers &&
         storageBuffers <= limits.maxDescriptorSetStorageBuffers &&
@@ -148,9 +157,11 @@ bool supportsDescriptorBindings(VkDevice device, const std::vector<std::vector<V
 VulkanDevice::VulkanDevice(VulkanAdapter* adapter, VkDevice device, 
     const QueueIndices& queueIndices, 
     Bool enablePipelineCaching, 
-    const char* pipelineCacheFilePath)
+    const char* pipelineCacheFilePath,
+    Bool enableRayTracing)
     : m_device(device)
     , m_adapter(adapter)
+    , m_enableRayTracing(enableRayTracing)
     , m_queueIndices(queueIndices)
     , m_graphicsQueue(VK_NULL_HANDLE)
     , m_computeQueue(VK_NULL_HANDLE)
@@ -214,6 +225,9 @@ void VulkanDevice::release()
             delete retired.resource;
         m_retiredResources.clear();
         m_trackedFrames.clear();
+        for (VulkanAccelerationStructure* structure : m_accelerationStructures)
+            delete structure;
+        m_accelerationStructures.clear();
         m_allocator.release();
         for (const auto& sampler : m_samplers)
             vkDestroySampler(m_device, sampler.second, nullptr);
@@ -227,6 +241,214 @@ void VulkanDevice::release()
         vkDestroyDevice(m_device, nullptr);
     }
     m_device = VK_NULL_HANDLE;
+}
+
+AccelerationStructure* VulkanDevice::createAccelerationStructure(const AccelerationStructureDescription& description)
+{
+    const U32 allowedFlags = AccelerationStructureBuildFlags_AllowUpdate |
+        AccelerationStructureBuildFlags_PreferFastTrace | AccelerationStructureBuildFlags_PreferFastBuild;
+    if (!m_enableRayTracing || (description.flags & ~allowedFlags) ||
+        ((description.flags & AccelerationStructureBuildFlags_PreferFastTrace) &&
+         (description.flags & AccelerationStructureBuildFlags_PreferFastBuild)) ||
+        (description.type != AccelerationStructureType_BottomLevel &&
+         description.type != AccelerationStructureType_TopLevel))
+    {
+        R_ERROR("Vulkan", "Invalid acceleration structure description or ray tracing is disabled.");
+        return nullptr;
+    }
+
+    const auto getSizes = reinterpret_cast<PFN_vkGetAccelerationStructureBuildSizesKHR>(
+        vkGetDeviceProcAddr(m_device, "vkGetAccelerationStructureBuildSizesKHR"));
+    const auto create = reinterpret_cast<PFN_vkCreateAccelerationStructureKHR>(
+        vkGetDeviceProcAddr(m_device, "vkCreateAccelerationStructureKHR"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyAccelerationStructureKHR>(
+        vkGetDeviceProcAddr(m_device, "vkDestroyAccelerationStructureKHR"));
+    const auto getAddress = reinterpret_cast<PFN_vkGetAccelerationStructureDeviceAddressKHR>(
+        vkGetDeviceProcAddr(m_device, "vkGetAccelerationStructureDeviceAddressKHR"));
+    if (!getSizes || !create || !destroy || !getAddress)
+    {
+        R_ERROR("Vulkan", "Required acceleration structure entry points are unavailable.");
+        return nullptr;
+    }
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR asProperties = {};
+    asProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 properties = {};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &asProperties;
+    vkGetPhysicalDeviceProperties2(m_adapter->get(), &properties);
+
+    const bool top = description.type == AccelerationStructureType_TopLevel;
+    if ((top && (!description.maxInstanceCount || description.geometryCount || description.geometries ||
+                 description.maxInstanceCount > asProperties.maxInstanceCount)) ||
+        (!top && (!description.geometryCount || !description.geometries || description.maxInstanceCount ||
+                  description.geometryCount > asProperties.maxGeometryCount)))
+    {
+        R_ERROR("Vulkan", "Invalid acceleration structure geometry or instance capacity.");
+        return nullptr;
+    }
+    std::vector<VkAccelerationStructureGeometryKHR> geometries(top ? 1 : description.geometryCount);
+    std::vector<U32> counts(geometries.size());
+    U64 primitiveTotal = 0;
+    if (top)
+    {
+        geometries[0].sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+        geometries[0].geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        geometries[0].geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+        counts[0] = description.maxInstanceCount;
+    }
+    else
+    {
+        VkFormatProperties formatProperties = {};
+        vkGetPhysicalDeviceFormatProperties(m_adapter->get(), VK_FORMAT_R32G32B32_SFLOAT, &formatProperties);
+        if (!(formatProperties.bufferFeatures & VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR))
+        {
+            R_ERROR("Vulkan", "Triangle vertex format does not support acceleration structure builds.");
+            return nullptr;
+        }
+        for (U32 i = 0; i < description.geometryCount; ++i)
+        {
+            const auto& input = description.geometries[i];
+            const U32 allowedGeometryFlags = AccelerationStructureGeometryFlags_Opaque |
+                AccelerationStructureGeometryFlags_NoDuplicateAnyHit;
+            const U32 elementCount = input.indices ? input.indexCount : input.vertexCount;
+            if (input.vertexFormat != ResourceFormat_R32G32B32_Float ||
+                input.vertexCount < 3 || input.vertexStrideBytes < 12 ||
+                (input.vertexStrideBytes & 3) || !elementCount || elementCount % 3 ||
+                (!input.indices && (input.indexCount || input.indexOffsetBytes)) ||
+                (input.indices && input.indexType != IndexType_Unsigned16 && input.indexType != IndexType_Unsigned32) ||
+                (input.flags & ~allowedGeometryFlags))
+            {
+                R_ERROR("Vulkan", "Invalid acceleration structure triangle capacity.");
+                return nullptr;
+            }
+            auto& geometry = geometries[i];
+            geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+            geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            if (input.flags & AccelerationStructureGeometryFlags_Opaque)
+                geometry.flags |= VK_GEOMETRY_OPAQUE_BIT_KHR;
+            if (input.flags & AccelerationStructureGeometryFlags_NoDuplicateAnyHit)
+                geometry.flags |= VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
+            auto& triangles = geometry.geometry.triangles;
+            triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+            triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            triangles.vertexStride = input.vertexStrideBytes;
+            triangles.maxVertex = input.vertexCount - 1;
+            triangles.indexType = input.indices
+                ? (input.indexType == IndexType_Unsigned16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32)
+                : VK_INDEX_TYPE_NONE_KHR;
+            counts[i] = elementCount / 3;
+            primitiveTotal += counts[i];
+        }
+        if (primitiveTotal > asProperties.maxPrimitiveCount)
+        {
+            R_ERROR("Vulkan", "Acceleration structure primitive capacity exceeds the device limit.");
+            return nullptr;
+        }
+    }
+
+    VkAccelerationStructureBuildGeometryInfoKHR build = {};
+    build.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    build.type = top ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    if (description.flags & AccelerationStructureBuildFlags_AllowUpdate)
+        build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    if (description.flags & AccelerationStructureBuildFlags_PreferFastTrace)
+        build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    if (description.flags & AccelerationStructureBuildFlags_PreferFastBuild)
+        build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    build.geometryCount = static_cast<U32>(geometries.size());
+    build.pGeometries = geometries.data();
+    VkAccelerationStructureBuildSizesInfoKHR sizes = {};
+    sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+    getSizes(m_device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &build, counts.data(), &sizes);
+    if (!sizes.accelerationStructureSize || !sizes.buildScratchSize)
+    {
+        R_ERROR("Vulkan", "Failed to query acceleration structure build sizes.");
+        return nullptr;
+    }
+    std::unique_ptr<VulkanAccelerationStructure> structure(new VulkanAccelerationStructure(m_device, m_allocator));
+    structure->type = description.type;
+    structure->flags = description.flags;
+    structure->maxInstanceCount = description.maxInstanceCount;
+    structure->buildScratchSize = sizes.buildScratchSize;
+    structure->updateScratchSize = sizes.updateScratchSize;
+    if (!top)
+        structure->geometries.assign(description.geometries, description.geometries + description.geometryCount);
+
+    const auto families = getQueueFamilyIndices();
+    VkBufferCreateInfo bufferInfo = {};
+    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufferInfo.size = sizes.accelerationStructureSize;
+    bufferInfo.usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bufferInfo.sharingMode = families.size() > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+    if (families.size() > 1)
+    {
+        bufferInfo.queueFamilyIndexCount = static_cast<U32>(families.size());
+        bufferInfo.pQueueFamilyIndices = families.data();
+    }
+    VkResult result = vkCreateBuffer(m_device, &bufferInfo, nullptr, &structure->buffer);
+    if (result == VK_SUCCESS)
+        result = m_allocator.allocateBuffer(structure->buffer, ResourceMemoryUsage_Default, structure->allocation, true);
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to create acceleration structure backing buffer (VkResult %d).", result);
+        return nullptr;
+    }
+    VkAccelerationStructureCreateInfoKHR createInfo = {};
+    createInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+    createInfo.buffer = structure->buffer;
+    createInfo.size = sizes.accelerationStructureSize;
+    createInfo.type = build.type;
+    result = create(m_device, &createInfo, nullptr, &structure->handle);
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to create acceleration structure (VkResult %d).", result);
+        return nullptr;
+    }
+    VkAccelerationStructureDeviceAddressInfoKHR addressInfo = {};
+    addressInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+    addressInfo.accelerationStructure = structure->handle;
+    structure->address = getAddress(m_device, &addressInfo);
+    if (!structure->address)
+    {
+        R_ERROR("Vulkan", "Failed to obtain acceleration structure device address.");
+        return nullptr;
+    }
+    structure->descriptor.viewType = ResourceViewType_ShaderResource;
+    structure->descriptor.dimension = ResourceViewDimension_RayTraceAccelerationStructure;
+    structure->descriptor.handle = reinterpret_cast<Descriptor::ViewHandle>(structure->handle);
+    structure->descriptor.accelerationStructure = structure.get();
+    std::lock_guard<std::mutex> lock(m_resourceMutex);
+    m_accelerationStructures.insert(structure.get());
+    return structure.release();
+}
+
+ResultCode VulkanDevice::freeAccelerationStructure(AccelerationStructure* accelerationStructure)
+{
+    if (!accelerationStructure)
+        return RecluseResult_NullPtrExcept;
+    collectRetiredResources();
+    std::unique_lock<std::mutex> lock(m_resourceMutex);
+    auto it = std::find_if(m_accelerationStructures.begin(), m_accelerationStructures.end(),
+        [accelerationStructure](VulkanAccelerationStructure* value) { return value == accelerationStructure; });
+    if (it == m_accelerationStructures.end())
+        return RecluseResult_NotFound;
+    if (!m_trackedFrames.empty())
+    {
+        R_ERROR("Vulkan", "Cannot free an acceleration structure while frames are in flight.");
+        return RecluseResult_Failed;
+    }
+    VulkanAccelerationStructure* structure = *it;
+    for (const auto& table : m_persistentResources)
+        for (ResourceView view : table.second.entries)
+            if (view == reinterpret_cast<ResourceView>(&structure->descriptor))
+            {
+                R_ERROR("Vulkan", "Cannot free an acceleration structure referenced by a persistent table.");
+                return RecluseResult_Failed;
+            }
+    m_accelerationStructures.erase(it);
+    lock.unlock();
+    delete structure;
+    return RecluseResult_Ok;
 }
 
 Resource* VulkanDevice::createResource(const Resource::Description& description,
@@ -314,9 +536,10 @@ Resource* VulkanDevice::createResource(const Resource::Description& description,
 
     const ResourceUsageFlags allowedBufferUsage = ResourceUsage_VertexBuffer | ResourceUsage_IndexBuffer |
         ResourceUsage_ConstantBuffer | ResourceUsage_ShaderResource | ResourceUsage_UnorderedAccess |
-        ResourceUsage_IndirectBuffer;
+        ResourceUsage_IndirectBuffer | ResourceUsage_AccelerationStructureBuildInput;
     if (description.type != ResourceType_Buffer || description.width == 0 ||
         (description.usage & ~allowedBufferUsage) ||
+        ((description.usage & ResourceUsage_AccelerationStructureBuildInput) && !m_enableRayTracing) ||
         (initialSizeBytes && (!pInitialData || initialSizeBytes > description.width)) ||
         (pInitialData && !initialSizeBytes))
     {
@@ -331,6 +554,9 @@ Resource* VulkanDevice::createResource(const Resource::Description& description,
     if (description.usage & (ResourceUsage_ShaderResource | ResourceUsage_UnorderedAccess))
         usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     if (description.usage & ResourceUsage_IndirectBuffer) usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    const bool deviceAddress = (description.usage & ResourceUsage_AccelerationStructureBuildInput) != 0;
+    if (deviceAddress)
+        usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
     const bool hostVisible = description.memoryUsage == ResourceMemoryUsage_Dynamic ||
@@ -361,11 +587,11 @@ Resource* VulkanDevice::createResource(const Resource::Description& description,
         return nullptr;
     }
     Allocation allocation;
-    result = m_allocator.allocateBuffer(buffer, description.memoryUsage, allocation);
+    result = m_allocator.allocateBuffer(buffer, description.memoryUsage, allocation, deviceAddress);
     if (result != VK_SUCCESS)
     {
         collectRetiredResources();
-        result = m_allocator.allocateBuffer(buffer, description.memoryUsage, allocation);
+        result = m_allocator.allocateBuffer(buffer, description.memoryUsage, allocation, deviceAddress);
     }
     if (result != VK_SUCCESS)
     {
@@ -396,7 +622,13 @@ DescriptorLayoutHandle VulkanDevice::createDescriptorLayout(const DescriptorTabl
 {
     std::vector<std::vector<VkDescriptorSetLayoutBinding>> sets;
     const VkPhysicalDeviceLimits limits = VulkanAdapter::gatherProperties(m_adapter->get()).limits;
-    if (!buildDescriptorBindings(entries, count, limits, sets) || !supportsDescriptorBindings(m_device, sets))
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR asLimits = {};
+    asLimits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 properties = {};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &asLimits;
+    if (m_enableRayTracing) vkGetPhysicalDeviceProperties2(m_adapter->get(), &properties);
+    if (!buildDescriptorBindings(entries, count, limits, m_enableRayTracing ? &asLimits : nullptr, sets) || !supportsDescriptorBindings(m_device, sets))
     {
         R_ERROR("Vulkan", "Invalid descriptor layout.");
         return {};
@@ -440,7 +672,7 @@ PersistentResourceTable VulkanDevice::createPersistentResourceTable(DescriptorLa
             const ResourceViewType expected = entry.type == DescriptorType_ConstantBuffer ? ResourceViewType_ConstantBuffer :
                 entry.type == DescriptorType_ShaderResource ? ResourceViewType_ShaderResource : ResourceViewType_UnorderedAccess;
             if (!view || view->viewType != expected || view->dimension != entry.dimension ||
-                m_resourceMap.find(view->resource) == m_resourceMap.end())
+                (!view->accelerationStructure && m_resourceMap.find(view->resource) == m_resourceMap.end()))
             {
                 R_ERROR("Vulkan", "Persistent resource table contains an incompatible view.");
                 return {};
@@ -665,6 +897,9 @@ const Descriptor* VulkanDevice::findResourceView(ResourceView view, U64 frameSer
             if (descriptor)
                 return descriptor;
         }
+        for (const VulkanAccelerationStructure* structure : m_accelerationStructures)
+            if (reinterpret_cast<ResourceView>(&structure->descriptor) == view)
+                return &structure->descriptor;
         for (const RetiredResource& retired : m_retiredResources)
         {
             if (retired.serial < frameSerial)
@@ -710,7 +945,13 @@ Pipeline VulkanDevice::createPipeline(const PipelineDescription& description)
     }
     std::vector<std::vector<VkDescriptorSetLayoutBinding>> bindings;
     const VkPhysicalDeviceLimits limits = VulkanAdapter::gatherProperties(m_adapter->get()).limits;
-    if (!buildDescriptorBindings(layouts, tables, limits, bindings) || !supportsDescriptorBindings(m_device, bindings))
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR asLimits = {};
+    asLimits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 properties = {};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &asLimits;
+    if (m_enableRayTracing) vkGetPhysicalDeviceProperties2(m_adapter->get(), &properties);
+    if (!buildDescriptorBindings(layouts, tables, limits, m_enableRayTracing ? &asLimits : nullptr, bindings) || !supportsDescriptorBindings(m_device, bindings))
     {
         R_ERROR("Vulkan", "Invalid descriptor layout.");
         return Pipeline();
@@ -1079,6 +1320,14 @@ bool VulkanDevice::ownsResource(Resource* resource, U64 frameSerial) const
         return true;
     return std::any_of(m_retiredResources.begin(), m_retiredResources.end(),
         [=](const RetiredResource& retired) { return retired.resource == resource && retired.serial >= frameSerial; });
+}
+
+VulkanAccelerationStructure* VulkanDevice::findAccelerationStructure(AccelerationStructure* structure) const
+{
+    std::lock_guard<std::mutex> lock(m_resourceMutex);
+    auto it = std::find_if(m_accelerationStructures.begin(), m_accelerationStructures.end(),
+        [structure](VulkanAccelerationStructure* value) { return value == structure; });
+    return it == m_accelerationStructures.end() ? nullptr : *it;
 }
 
 ResultCode VulkanDevice::freeResource(Resource* resource)

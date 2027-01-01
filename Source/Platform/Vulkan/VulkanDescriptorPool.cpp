@@ -35,7 +35,7 @@ VkResult DescriptorPool::initialize(VkDevice device, const Description& descript
     poolCi.maxSets = description.maxSets;
     poolCi.flags = type == DescriptorPoolType_Dynamic ? VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT :  0;
     
-    static const uint kSize = 5;
+    static const uint kSize = 6;
     VkDescriptorPoolSize descriptorSizes[kSize];
     descriptorSizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     descriptorSizes[0].descriptorCount = description.numUniformBuffers;
@@ -52,7 +52,9 @@ VkResult DescriptorPool::initialize(VkDevice device, const Description& descript
     descriptorSizes[4].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     descriptorSizes[4].descriptorCount = description.numSampledImages;
 
-    poolCi.poolSizeCount = kSize;
+    descriptorSizes[5].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    descriptorSizes[5].descriptorCount = description.numAccelerationStructures;
+    poolCi.poolSizeCount = description.numAccelerationStructures ? kSize : kSize - 1;
     poolCi.pPoolSizes = descriptorSizes;
 
     VkResult result = vkCreateDescriptorPool(device, &poolCi, nullptr, &m_pool);
@@ -190,20 +192,14 @@ VkDescriptorType Descriptor::resolveType(DescriptorType bindType, ResourceViewDi
         case DescriptorType_ShaderResource:
             if (dimension == ResourceViewDimension_Buffer)
                 type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-#if defined(RECLUSE_RAYTRACING_HEADER)
             else if (dimension == ResourceViewDimension_RayTraceAccelerationStructure)
                 type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-#endif
             else
                 type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; 
             break;
         case DescriptorType_UnorderedAccess:        
             if (dimension == ResourceViewDimension_Buffer)
                 type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-#if defined(RECLUSE_RAYTRACING_HEADER)
-            else if (dimension == ResourceViewDimension_RayTraceAccelerationStructure)
-                type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-#endif
             else
                 type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             break;

@@ -56,6 +56,15 @@ const uint32_t rotatingBoxMeshShader[] =
 const uint32_t rotatingRayBoxShader[] =
 #include "RotatingRayBoxRgen.inc"
 ;
+const uint32_t raySceneRaygenShader[] =
+#include "RaySceneRgen.inc"
+;
+const uint32_t raySceneMissShader[] =
+#include "RaySceneRmiss.inc"
+;
+const uint32_t raySceneClosestHitShader[] =
+#include "RaySceneRchit.inc"
+;
 const uint32_t rayBoxPresentShader[] =
 #include "RayBoxPresentFrag.inc"
 ;
@@ -2864,6 +2873,301 @@ TEST_F(VulkanPipelineTest, RotatingIndexedBox)
 TEST_F(VulkanPipelineTest, RotatingMeshBox)
 {
     runRotatingBox(true);
+}
+
+TEST_F(VulkanPipelineTest, RayTracedPrimitivesCastShadows)
+{
+    if (!initializeDevice(false, true, true))
+        GTEST_SKIP() << "Vulkan validation or ray tracing pipeline support is unavailable.";
+    auto windowDeleter = [](Window* window) { if (window) Window::destroy(window); };
+    std::unique_ptr<Window, decltype(windowDeleter)> window(
+        Window::create("Ray traced primitives and shadows", 0, 0, 800, 600), windowDeleter);
+    if (!window) GTEST_SKIP() << "Window system is unavailable.";
+    window->setToCenter();
+    window->show();
+    Swapchain::Description swapchainDescription = {};
+    swapchainDescription.renderWidth = window->getWidth();
+    swapchainDescription.renderHeight = window->getHeight();
+    swapchainDescription.format = ResourceFormat_R8G8B8A8_Unorm;
+    swapchainDescription.numFrames = 2;
+    swapchainDescription.presentMode = Swapchain::PresentMode_VSync;
+    swapchainDescription.windowHandle = window->getNativeHandle();
+    auto swapchainDeleter = [this](Swapchain* value) { if (value) device->freeSwapchain(value); };
+    std::unique_ptr<Swapchain, decltype(swapchainDeleter)> swapchain(device->createSwapchain(swapchainDescription), swapchainDeleter);
+    ASSERT_NE(swapchain, nullptr);
+    ASSERT_TRUE(swapchain->isValid());
+    const auto actual = swapchain->getDescription();
+    const U32 width = actual.renderWidth, height = actual.renderHeight;
+    const U32 pixelCount = width * height, readbackBytes = pixelCount * sizeof(U32);
+
+    std::vector<PhongVertex> vertices;
+    std::vector<U16> indices;
+    Mesh meshes[4];
+    meshes[0] = beginMesh(vertices, indices);
+    appendGrid(vertices, indices, meshes[0], 1, 1, [](float u, float v) {
+        return PhongVertex { { (u * 2 - 1) * 8, 0, (v * 2 - 1) * 8 }, { 0, 1, 0 }, { u, v } };
+    });
+    meshes[1] = appendBox(vertices, indices, 0.65f);
+    meshes[2] = appendSphere(vertices, indices, 0.65f);
+    meshes[3] = appendTorus(vertices, indices, 0.6f, 0.24f);
+    Resource::Description buffer = {};
+    buffer.type = ResourceType_Buffer;
+    buffer.memoryUsage = ResourceMemoryUsage_Dynamic;
+    buffer.usage = ResourceUsage_AccelerationStructureBuildInput;
+    buffer.width = static_cast<U32>(vertices.size() * sizeof(PhongVertex));
+    Resource* vertexBuffer = device->createResource(buffer, vertices.data(), buffer.width);
+    ASSERT_NE(vertexBuffer, nullptr);
+    buffer.width = static_cast<U32>(indices.size() * sizeof(U16));
+    Resource* indexBuffer = device->createResource(buffer, indices.data(), buffer.width);
+    ASSERT_NE(indexBuffer, nullptr);
+
+    AccelerationStructureTriangles geometries[4] = {};
+    AccelerationStructure* bottom[4] = {};
+    for (U32 i = 0; i < 4; ++i)
+    {
+        auto& geometry = geometries[i];
+        geometry.vertices = vertexBuffer;
+        geometry.vertexOffsetBytes = U64(meshes[i].vertexOffset) * sizeof(PhongVertex);
+        geometry.vertexCount = (i == 3 ? static_cast<U32>(vertices.size()) : meshes[i + 1].vertexOffset) - meshes[i].vertexOffset;
+        geometry.vertexStrideBytes = sizeof(PhongVertex);
+        geometry.indices = indexBuffer;
+        geometry.indexOffsetBytes = U64(meshes[i].firstIndex) * sizeof(U16);
+        geometry.indexCount = meshes[i].indexCount;
+        geometry.indexType = IndexType_Unsigned16;
+        geometry.flags = AccelerationStructureGeometryFlags_Opaque;
+        AccelerationStructureDescription description = {};
+        description.geometries = &geometry;
+        description.geometryCount = 1;
+        bottom[i] = device->createAccelerationStructure(description);
+        ASSERT_NE(bottom[i], nullptr);
+    }
+    AccelerationStructureDescription topDescription = {};
+    topDescription.type = AccelerationStructureType_TopLevel;
+    topDescription.flags = AccelerationStructureBuildFlags_AllowUpdate;
+    topDescription.maxInstanceCount = 7;
+    AccelerationStructure* top = device->createAccelerationStructure(topDescription);
+    ASSERT_NE(top, nullptr);
+    AccelerationStructureInstance instances[7] = {};
+    const float positions[7][3] = {
+        { 0, 0, 0 }, { -2.35f, 0.65f, -1.4f }, { -2.65f, 0.65f, 2.0f },
+        { 0, 0.65f, -1.4f }, { 0, 0.65f, 2.0f },
+        { 2.35f, 0.24f, -1.4f }, { 2.65f, 0.24f, 2.0f }
+    };
+    for (U32 i = 0; i < 7; ++i)
+    {
+        instances[i].bottomLevel = bottom[i == 0 ? 0 : (i + 1) / 2];
+        for (U32 axis = 0; axis < 3; ++axis)
+        {
+            instances[i].transform[axis][axis] = 1;
+            instances[i].transform[axis][3] = positions[i][axis];
+        }
+        instances[i].instanceId = i + 1;
+        instances[i].flags = AccelerationStructureInstanceFlags_DisableTriangleCulling;
+    }
+
+    DescriptorTableLayout rayEntries[] = {
+        { DescriptorType_ShaderResource, ResourceViewDimension_RayTraceAccelerationStructure, 0, 0, 1 },
+        { DescriptorType_UnorderedAccess, ResourceViewDimension_2D, 0, 0, 1 },
+        { DescriptorType_UnorderedAccess, ResourceViewDimension_Buffer, 0, 0, 1 }
+    };
+    DescriptorLayoutHandle rayLayout = device->createDescriptorLayout(rayEntries, 3);
+    ASSERT_TRUE(rayLayout.isValid());
+    PipelineDescription ray(PipelineType_RayTrace);
+    ray.layoutHandle = rayLayout;
+    ray.info.raytrace.raygen = makeShaderDescription(raySceneRaygenShader, sizeof(raySceneRaygenShader));
+    ray.info.raytrace.miss = makeShaderDescription(raySceneMissShader, sizeof(raySceneMissShader));
+    ray.info.raytrace.closesthit = makeShaderDescription(raySceneClosestHitShader, sizeof(raySceneClosestHitShader));
+    ray.info.raytrace.maxRecursionDepth = 1;
+    Pipeline rayPipeline = device->createPipeline(ray);
+    ASSERT_TRUE(rayPipeline.isValid());
+    DescriptorTableLayout presentEntries[] = {
+        { DescriptorType_ShaderResource, ResourceViewDimension_2D, 0, 0, 1 },
+        { DescriptorType_Sampler, ResourceViewDimension_Unknown, 0, 0, 1 }
+    };
+    DescriptorLayoutHandle presentLayout = device->createDescriptorLayout(presentEntries, 2);
+    ASSERT_TRUE(presentLayout.isValid());
+    PipelineDescription present(PipelineType_Graphics);
+    present.layoutHandle = presentLayout;
+    present.info.graphics.vs = makeShaderDescription(descriptorDrawVertexShader, sizeof(descriptorDrawVertexShader));
+    present.info.graphics.ps = makeShaderDescription(rayBoxPresentShader, sizeof(rayBoxPresentShader));
+    present.info.graphics.numColorAttachments = 1;
+    present.info.graphics.colorAttachmentFormats[0] = actual.format;
+    present.info.graphics.topology = Topology_TriangleList;
+    Pipeline presentPipeline = device->createPipeline(present);
+    ASSERT_TRUE(presentPipeline.isValid());
+
+    Resource::Description imageDescription = {};
+    imageDescription.type = ResourceType_Texture2D;
+    imageDescription.width = width;
+    imageDescription.height = height;
+    imageDescription.depthOrArraySize = 1;
+    imageDescription.format = ResourceFormat_R8G8B8A8_Unorm;
+    imageDescription.usage = static_cast<ResourceUsage>(ResourceUsage_UnorderedAccess | ResourceUsage_ShaderResource);
+    Resource* image = device->createResource(imageDescription);
+    ASSERT_NE(image, nullptr);
+    ResourceViewDescription imageView = {};
+    imageView.type = ResourceViewType_UnorderedAccess;
+    imageView.dimension = ResourceViewDimension_2D;
+    imageView.format = imageDescription.format;
+    imageView.texture.mipLevelCount = 1;
+    imageView.texture.arrayLayerCount = 1;
+    ResourceView storageView = image->asView(imageView);
+    imageView.type = ResourceViewType_ShaderResource;
+    ResourceView sampledView = image->asView(imageView);
+    ASSERT_NE(storageView, 0u);
+    ASSERT_NE(sampledView, 0u);
+    buffer.width = readbackBytes;
+    buffer.memoryUsage = ResourceMemoryUsage_Readback;
+    buffer.usage = ResourceUsage_UnorderedAccess;
+    Resource* metadata = device->createResource(buffer);
+    Resource* imageReadback = device->createResource(copyBufferDescription(readbackBytes, ResourceMemoryUsage_Readback));
+    ASSERT_NE(metadata, nullptr);
+    ASSERT_NE(imageReadback, nullptr);
+    ResourceViewDescription metadataView = {};
+    metadataView.type = ResourceViewType_UnorderedAccess;
+    metadataView.dimension = ResourceViewDimension_Buffer;
+    metadataView.format = ResourceFormat_R32_Uint;
+    metadataView.buffer.numElements = pixelCount;
+    ResourceView rayViews[] = { top->asView(), storageView, metadata->asView(metadataView) };
+    for (ResourceView view : rayViews) ASSERT_NE(view, 0u);
+    SamplerId sampler = device->createSampler({});
+    ASSERT_NE(sampler, 0u);
+    FrameProcess::Description frameDescription = {};
+    frameDescription.maxFramesInFlight = 2;
+    frameDescription.numCommandListJobThreads = 1;
+    frameProcess = device->createFrameProcess(frameDescription);
+    ASSERT_NE(frameProcess, nullptr);
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    CommandList* lists[] = { &list };
+    std::vector<uint8_t> images[2], hits[2];
+    for (U32 pass = 0; pass < 3; ++pass)
+    {
+        if (pass) list.reset();
+        for (U32 i = 1; i < 7; ++i) instances[i].mask = pass == 1 ? 0 : 0xff;
+        list.begin();
+        if (!pass)
+            for (U32 i = 0; i < 4; ++i)
+                ASSERT_EQ(list.buildBottomLevelAccelerationStructure(bottom[i], &geometries[i], 1), RecluseResult_Ok);
+        ASSERT_EQ(list.buildTopLevelAccelerationStructure(top, instances, 7, pass != 0), RecluseResult_Ok);
+        list.transition(image, ResourceState_UnorderedAccess);
+        list.transition(metadata, ResourceState_UnorderedAccess);
+        list.bindPipeline(rayPipeline);
+        list.bindResourceTable(rayViews, sizeof(rayViews));
+        list.dispatchRays(width, height, 1);
+        if (pass < 2)
+        {
+            list.transition(image, ResourceState_CopySource);
+            list.transition(imageReadback, ResourceState_CopyDestination);
+            list.copyResource(imageReadback, image);
+        }
+        else
+            list.transition(image, ResourceState_ShaderResource);
+        list.end();
+        frameProcess->beginFrame({});
+        ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+        if (pass < 2)
+        {
+            images[pass] = readBack(imageReadback, readbackBytes);
+            hits[pass] = readBack(metadata, readbackBytes);
+            ASSERT_EQ(images[pass].size(), readbackBytes);
+            ASSERT_EQ(hits[pass].size(), readbackBytes);
+        }
+    }
+    U32 hitCounts[8] = {}, visiblePixels[8] = {}, planeShadowsRemoved = 0, brighterShadows = 0, highlights = 0;
+    U32 minimumDiffuse[8], maximumDiffuse[8] = {}, minimumBrightness[8], maximumBrightness[8] = {};
+    std::fill(std::begin(minimumDiffuse), std::end(minimumDiffuse), 255u);
+    std::fill(std::begin(minimumBrightness), std::end(minimumBrightness), 765u);
+    const float colorSum[8] = { 0, 0.55f + 0.57f + 0.60f, 0.85f + 0.20f + 0.16f,
+        0.90f + 0.53f + 0.12f, 0.16f + 0.48f + 0.90f, 0.18f + 0.75f + 0.40f,
+        0.67f + 0.26f + 0.82f, 0.12f + 0.72f + 0.74f };
+    for (U32 pixel = 0; pixel < pixelCount; ++pixel)
+    {
+        U32 original = 0, unoccluded = 0;
+        std::memcpy(&original, &hits[0][pixel * sizeof(U32)], sizeof(U32));
+        std::memcpy(&unoccluded, &hits[1][pixel * sizeof(U32)], sizeof(U32));
+        const U32 id = original & 0xff;
+        ASSERT_LT(id, 8u);
+        ++hitCounts[id];
+        const U32 diffuse = (original >> 16) & 0xff;
+        minimumDiffuse[id] = std::min(minimumDiffuse[id], diffuse);
+        maximumDiffuse[id] = std::max(maximumDiffuse[id], diffuse);
+        const U32 brightness = U32(images[0][pixel * 4]) + images[0][pixel * 4 + 1] + images[0][pixel * 4 + 2];
+        minimumBrightness[id] = std::min(minimumBrightness[id], brightness);
+        maximumBrightness[id] = std::max(maximumBrightness[id], brightness);
+        if (brightness > 30) ++visiblePixels[id];
+        if (id && float(brightness) > colorSum[id] * (0.16f * 255.0f + 0.84f * diffuse) + 15.0f)
+            ++highlights;
+        if (id == 1 && (original & 0x100) && (unoccluded & 0xff) == 1 && !(unoccluded & 0x100))
+        {
+            ++planeShadowsRemoved;
+            U32 before = 0, after = 0;
+            for (U32 channel = 0; channel < 3; ++channel)
+            {
+                before += images[0][pixel * 4 + channel];
+                after += images[1][pixel * 4 + channel];
+            }
+            if (after > before + 15) ++brighterShadows;
+        }
+    }
+    EXPECT_GT(hitCounts[0], 100u) << "Background rays must miss.";
+    for (U32 id = 1; id < 8; ++id)
+    {
+        EXPECT_GT(hitCounts[id], 100u) << "Instance " << id << " is not hit.";
+        EXPECT_GT(visiblePixels[id], 100u) << "Instance " << id << " is not visible in the image.";
+    }
+    EXPECT_GT(maximumDiffuse[4], minimumDiffuse[4] + 20u) << "Sphere lighting should vary with its normal.";
+    EXPECT_GT(maximumDiffuse[6], minimumDiffuse[6] + 20u) << "Torus lighting should vary with its normal.";
+    EXPECT_GT(maximumBrightness[4], minimumBrightness[4] + 30u) << "Sphere pixels should reflect the lighting.";
+    EXPECT_GT(maximumBrightness[6], minimumBrightness[6] + 30u) << "Torus pixels should reflect the lighting.";
+    EXPECT_GT(highlights, 20u) << "The rendered image should contain Phong specular highlights.";
+    EXPECT_GT(planeShadowsRemoved, 100u) << "Removing the objects should remove their plane shadows.";
+    EXPECT_GT(brighterShadows, 100u) << "Removing occluders should brighten the shadowed plane.";
+
+    const auto start = std::chrono::steady_clock::now();
+    U32 frames = 0;
+    while (std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count() < 3.0f && !window->shouldClose())
+    {
+        pollEvents();
+        if (window->isMinimized()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
+        FrameProcess::FrameDescription frame = {};
+        frame.swapchain = swapchain.get();
+        frameProcess->beginFrame(frame);
+        Resource* backbuffer = swapchain->currentBackbuffer();
+        imageView.type = ResourceViewType_RenderTarget;
+        imageView.format = actual.format;
+        ResourceView target = backbuffer->asView(imageView);
+        ASSERT_NE(target, 0u);
+        list.reset();
+        list.begin();
+        list.transition(image, ResourceState_ShaderResource);
+        list.transition(backbuffer, ResourceState_RenderTarget);
+        list.bindRenderTargets(&target, 1);
+        list.setViewport({ 0, 0, float(width), float(height), 0, 1 });
+        list.setScissor({ 0, 0, float(width), float(height) });
+        list.bindPipeline(presentPipeline);
+        list.bindResourceTable(&sampledView, sizeof(sampledView));
+        list.bindSamplerTable(&sampler, sizeof(sampler));
+        list.drawInstanced(3, 1, 0, 0);
+        list.transition(backbuffer, ResourceState_Present);
+        list.end();
+        ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+        ++frames;
+    }
+    EXPECT_GT(frames, 1u);
+    EXPECT_EQ(device->freeAccelerationStructure(top), RecluseResult_Ok);
+    for (AccelerationStructure* structure : bottom) EXPECT_EQ(device->freeAccelerationStructure(structure), RecluseResult_Ok);
+    for (Resource* resource : { vertexBuffer, indexBuffer, image, metadata, imageReadback })
+        EXPECT_EQ(device->freeResource(resource), RecluseResult_Ok);
+    EXPECT_EQ(device->freeSampler(sampler), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(rayPipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(presentPipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(rayLayout), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(presentLayout), RecluseResult_Ok);
 }
 
 TEST_F(VulkanPipelineTest, RotatingRayTracedBox)

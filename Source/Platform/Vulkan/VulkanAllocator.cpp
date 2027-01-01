@@ -35,8 +35,12 @@ bool isOutOfMemory(VkResult result)
 
 VkResult HeapInstance::initialize(VkDevice device, VkDeviceSize totalHeapSize, bool hostVisible)
 {
+    VkMemoryAllocateFlagsInfo flags = { };
+    flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo allocateInfo   = { };
     allocateInfo.sType                  = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocateInfo.pNext                  = m_tiling == MemoryTiling_LinearDeviceAddress ? &flags : nullptr;
     allocateInfo.memoryTypeIndex        = m_memoryTypeIndex;
     allocateInfo.allocationSize         = totalHeapSize;
 
@@ -126,7 +130,7 @@ void VulkanAllocator::release()
     m_device = VK_NULL_HANDLE;
 }
 
-VkResult VulkanAllocator::allocateBuffer(VkBuffer buffer, ResourceMemoryUsage usage, Allocation& output)
+VkResult VulkanAllocator::allocateBuffer(VkBuffer buffer, ResourceMemoryUsage usage, Allocation& output, bool deviceAddress)
 {
     VkMemoryDedicatedRequirements dedicated = { };
     dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
@@ -145,7 +149,7 @@ VkResult VulkanAllocator::allocateBuffer(VkBuffer buffer, ResourceMemoryUsage us
     request.requiresDedicated   = dedicated.requiresDedicatedAllocation;
     request.prefersDedicated    = dedicated.prefersDedicatedAllocation;
     request.usage               = usage;
-    request.tiling              = MemoryTiling_Linear;
+    request.tiling              = deviceAddress ? MemoryTiling_LinearDeviceAddress : MemoryTiling_Linear;
 
     VkResult result = allocate(request, output);
     if (result != VK_SUCCESS)
@@ -293,9 +297,15 @@ VkResult VulkanAllocator::allocateDedicated(const Request& request, U32 memoryTy
     if (m_deviceMemoryCount >= m_maxAllocationCount)
         return VK_ERROR_TOO_MANY_OBJECTS;
 
+    VkMemoryAllocateFlagsInfo flags = { };
+    flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryDedicatedAllocateInfo dedicated = request.dedicatedInfo;
+    flags.pNext = &dedicated;
     VkMemoryAllocateInfo allocateInfo   = { };
     allocateInfo.sType                  = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    allocateInfo.pNext                  = &request.dedicatedInfo;
+    allocateInfo.pNext                  = request.tiling == MemoryTiling_LinearDeviceAddress
+        ? static_cast<const void*>(&flags) : static_cast<const void*>(&dedicated);
     allocateInfo.memoryTypeIndex        = memoryTypeIndex;
     allocateInfo.allocationSize         = request.requirements.size;
 

@@ -7,6 +7,7 @@
 #include <Recluse/RenderApi/Swapchain.hpp>
 #include <Recluse/RenderApi/Pipeline.hpp>
 #include <Recluse/RenderApi/Resource.hpp>
+#include <Recluse/RenderApi/AccelerationStructure.hpp>
 #include <Recluse/RenderApi/Queue.hpp>
 
 namespace Recluse {
@@ -86,6 +87,9 @@ public:
     // requires a host-visible buffer; fill textures and device-only buffers by copying
     // from a staging buffer (copyResource).
     virtual Resource*       createResource(const Resource::Description& description, void* pInitialData = nullptr, uint initialSizeBytes = 0) = 0;
+    // Returns null when unsupported or when the description is invalid.
+    virtual RecluseRenderApi_PUBLIC_API AccelerationStructure* createAccelerationStructure(const AccelerationStructureDescription& description);
+    virtual RecluseRenderApi_PUBLIC_API ResultCode freeAccelerationStructure(AccelerationStructure* accelerationStructure);
     virtual Pipeline        createPipeline(const PipelineDescription& description) = 0;
 
     // Entries are copied. The handle can be freed after pipeline creation.

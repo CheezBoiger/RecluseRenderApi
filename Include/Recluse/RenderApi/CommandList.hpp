@@ -7,6 +7,7 @@
 #include <Recluse/Types.hpp>
 #include <Recluse/Memory/MemoryArena.hpp>
 #include <Recluse/RenderApi/Resource.hpp>
+#include <Recluse/RenderApi/AccelerationStructure.hpp>
 
 #include <RecluseRenderApi_exports.hpp>
 
@@ -126,6 +127,13 @@ public:
     // Bind a ray tracing pipeline and its descriptor tables before dispatching.
     void dispatchRays(U32 width, U32 height, U32 depth);
 
+    // Arrays are copied into list storage. Resources and structures must remain
+    // alive through encoding and GPU completion. Updates are in-place.
+    ResultCode buildBottomLevelAccelerationStructure(AccelerationStructure* destination,
+        const AccelerationStructureTriangles* geometries, U32 geometryCount, Bool update = false);
+    ResultCode buildTopLevelAccelerationStructure(AccelerationStructure* destination,
+        const AccelerationStructureInstance* instances, U32 instanceCount, Bool update = false);
+
     // Copies require the source to be in ResourceState_CopySource and the destination in
     // ResourceState_CopyDestination, and both to remain alive through encoding and GPU use.
     // A sizeBytes of zero copies the rest of the source buffer.
@@ -220,6 +228,8 @@ public:
 private:
     friend class FrameProcess;
 
+    ResultCode recordAccelerationStructureBuild(AccelerationStructure* destination, const void* input,
+        U32 count, U32 elementSize, U16 alignment, Bool topLevel, Bool update);
     Bool isInRenderPass() const { return m_renderPassAddress != 0ull; }
 
     // 256 KB is a good preinitial size, and should be cautiously used for mainly

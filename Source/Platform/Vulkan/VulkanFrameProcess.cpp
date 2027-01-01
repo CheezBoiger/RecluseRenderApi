@@ -66,6 +66,7 @@ void VulkanFrameProcess::beginFrame(const FrameDescription& frameDescription)
 
     m_device->retireTrackedFrame(frame.frameStream.serial);
     m_device->collectRetiredResources();
+    releaseAccelerationBuildBuffers(frame);
     frame.reset(device);
     m_currentFrameIndex = frameIndex;
 
@@ -82,6 +83,70 @@ void VulkanFrameProcess::beginFrame(const FrameDescription& frameDescription)
     }
     frame.frameStream.serial = m_device->beginTrackedFrame();
     m_frameReady = true;
+}
+
+AccelerationBuildBuffer VulkanFrameProcess::allocateAccelerationBuildBuffer(VkDeviceSize sizeBytes,
+    VkDeviceSize alignment, bool hostVisible)
+{
+    std::lock_guard<std::mutex> lock(m_transientMutex);
+    if (!m_frameReady || !sizeBytes || !alignment || (alignment & (alignment - 1)) ||
+        sizeBytes > UINT64_MAX - (alignment - 1))
+    {
+        R_ERROR("Vulkan", "Invalid acceleration build buffer allocation.");
+        return {};
+    }
+    AccelerationBuildBuffer buffer;
+    const auto families = m_device->getQueueFamilyIndices();
+    VkBufferCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.size = sizeBytes + alignment - 1;
+    info.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+        (hostVisible ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    info.sharingMode = families.size() > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+    if (families.size() > 1)
+    {
+        info.queueFamilyIndexCount = static_cast<U32>(families.size());
+        info.pQueueFamilyIndices = families.data();
+    }
+    VkDevice device = m_device->get();
+    VkResult result = vkCreateBuffer(device, &info, nullptr, &buffer.buffer);
+    if (result == VK_SUCCESS)
+        result = m_device->getAllocator().allocateBuffer(buffer.buffer,
+            hostVisible ? ResourceMemoryUsage_Dynamic : ResourceMemoryUsage_Default, buffer.allocation, true);
+    if (result != VK_SUCCESS)
+    {
+        R_ERROR("Vulkan", "Failed to allocate acceleration build buffer (VkResult %d).", result);
+        if (buffer.buffer) vkDestroyBuffer(device, buffer.buffer, nullptr);
+        return {};
+    }
+    VkBufferDeviceAddressInfo addressInfo = {};
+    addressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    addressInfo.buffer = buffer.buffer;
+    const auto getAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddressKHR>(
+        vkGetDeviceProcAddr(device, "vkGetBufferDeviceAddressKHR"));
+    const VkDeviceAddress base = getAddress ? getAddress(device, &addressInfo) : 0;
+    if (!base || base > UINT64_MAX - (alignment - 1) || (hostVisible && !buffer.allocation.mappedData))
+    {
+        R_ERROR("Vulkan", "Failed to obtain acceleration build buffer address or mapping.");
+        vkDestroyBuffer(device, buffer.buffer, nullptr);
+        m_device->getAllocator().free(buffer.allocation);
+        return {};
+    }
+    buffer.address = (base + alignment - 1) & ~(alignment - 1);
+    if (hostVisible)
+        buffer.mappedData = static_cast<char*>(buffer.allocation.mappedData) + (buffer.address - base);
+    m_frames[currentFrameIndex()].accelerationBuildBuffers.push_back(buffer);
+    return buffer;
+}
+
+void VulkanFrameProcess::releaseAccelerationBuildBuffers(Frame& frame)
+{
+    for (auto& buffer : frame.accelerationBuildBuffers)
+    {
+        vkDestroyBuffer(m_device->get(), buffer.buffer, nullptr);
+        m_device->getAllocator().free(buffer.allocation);
+    }
+    frame.accelerationBuildBuffers.clear();
 }
 
 TransientAllocation VulkanFrameProcess::allocateTransient(VkDeviceSize sizeBytes, VkDeviceSize alignment)
@@ -361,6 +426,8 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
     PacketBuilder dataPacket(frame.scratch.allocate(scratchSizeBytes));
     UPtr startDataAddress = dataPacket.raw();
     std::atomic<bool> encodingFailed(false);
+    std::mutex buildStateMutex;
+    std::unordered_map<VulkanAccelerationStructure*, AccelerationBuildState> pendingBuildStates;
 
     auto func = [&] (Frame& frame, uint familyIndex, VkCommandBuffer* commandbufferOut, CommandStreamChunk chunk) -> void {
         ThreadContext& threadContext = frame.threadContexts[getCurrentThreadId()];
@@ -375,6 +442,13 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
             frame.frameStream.serial, *this };
         if (!cmdBuffer || encoder(chunk, tracker) != VK_SUCCESS)
             encodingFailed.store(true);
+        else
+        {
+            std::lock_guard<std::mutex> lock(buildStateMutex);
+            for (const auto& state : encoder.buildStates())
+                if (!pendingBuildStates.emplace(state.first, state.second).second)
+                    encodingFailed.store(true);
+        }
 
         if (commandbufferOut)
             *commandbufferOut = cmdBuffer;
@@ -447,6 +521,12 @@ ResultCode VulkanFrameProcess::onSubmitCommandLists(CommandQueueType type, Comma
 
     frame.frameStream.sizeBytes += submitBytes;
 
+    for (const auto& state : pendingBuildStates)
+    {
+        std::lock_guard<std::mutex> lock(state.first->stateMutex);
+        state.first->built = true;
+        state.first->buildState = state.second;
+    }
     return result;
 }
 
@@ -488,6 +568,7 @@ void VulkanFrameProcess::release()
         for (VkFence fence : frame.frameStream.fences)
             vkDestroyFence(device, fence, nullptr);
         frame.transient.release(device, m_device->getAllocator());
+        releaseAccelerationBuildBuffers(frame);
 
         if (frame.frameSemaphore)
             vkDestroySemaphore(device, frame.frameSemaphore, nullptr);

@@ -55,6 +55,7 @@ enum CommandOpcode : u16
     CommandOpcode_BindIndexBuffer,
     CommandOpcode_CopyBuffer,
     CommandOpcode_AllocateConstantBuffer,
+    CommandOpcode_BuildAccelerationStructure,
 
     CommandOpcode_Count,
 };
@@ -185,6 +186,15 @@ struct CopyResourceCommand
 {
     Resource*       destination;
     Resource*       source;
+};
+
+struct BuildAccelerationStructureCommand
+{
+    AccelerationStructure* destination;
+    const void* input;
+    U32 count;
+    Bool topLevel;
+    Bool update;
 };
 
 // Marks views of command list constant buffers, the rest of the value being the data address.

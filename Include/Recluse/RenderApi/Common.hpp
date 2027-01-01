@@ -141,7 +141,9 @@ enum ResourceUsage
     ResourceUsage_IndirectBuffer        = (1 << 5),
     ResourceUsage_DepthStencil          = (1 << 6),
     ResourceUsage_UnorderedAccess       = (1 << 7),
-    ResourceUsage_AccelerationStructure = (1 << 8)
+    ResourceUsage_AccelerationStructure = (1 << 8),
+    // Buffer data consumed when building an acceleration structure.
+    ResourceUsage_AccelerationStructureBuildInput = (1 << 9)
 };
 
 typedef U32 ResourceUsageFlags;
@@ -196,6 +198,7 @@ enum ResourceViewDimension
     ResourceViewDimension_3D,
     ResourceViewDimension_Cube,
     ResourceViewDimension_CubeArray,
+    ResourceViewDimension_RayTraceAccelerationStructure,
 };
 
 struct ResourceViewDescription

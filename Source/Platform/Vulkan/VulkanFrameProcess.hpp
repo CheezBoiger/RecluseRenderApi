@@ -91,6 +91,14 @@ struct FrameStream
     U64 serial = 0;
 };
 
+struct AccelerationBuildBuffer
+{
+    VkBuffer buffer = VK_NULL_HANDLE;
+    Allocation allocation;
+    VkDeviceAddress address = 0;
+    void* mappedData = nullptr;
+};
+
 struct GlobalContext
 {
     MutexGuard                                                      secondaryCommandBufferMutex;
@@ -106,6 +114,7 @@ struct Frame
     VkSemaphore                                                     frameSemaphore;
     GlobalContext                                                   globalContext;
     TransientAllocator                                              transient;
+    std::vector<AccelerationBuildBuffer>                            accelerationBuildBuffers;
     void                                                            reset(VkDevice device);
 };
 
@@ -133,6 +142,7 @@ public:
 
     VkResult encode(const CommandStreamChunk& chunk, StateTracker& tracker);
     VkResult operator()(const CommandStreamChunk& chunk, StateTracker& tracker) { return encode(chunk, tracker); }
+    const std::unordered_map<VulkanAccelerationStructure*, AccelerationBuildState>& buildStates() const { return m_buildStates; }
 private:
     using CommandEncodeFn = void (VulkanCommandListEncoder::*)(const CommandStreamChunk&, UPtr, StateTracker&);
 
@@ -151,6 +161,7 @@ private:
     void encodeDispatch(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeDispatchMesh(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeDispatchRays(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeBuildAccelerationStructure(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeDraw(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeDrawIndexed(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeBindVertexBuffer(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
@@ -177,6 +188,7 @@ private:
     std::vector<ResourceView> m_resourceTable;
     // Constant buffers allocated by the command list being encoded.
     std::unordered_map<ResourceView, VkDescriptorBufferInfo> m_constantBuffers;
+    std::unordered_map<VulkanAccelerationStructure*, AccelerationBuildState> m_buildStates;
     std::vector<SamplerId> m_samplerTable;
     U64 m_persistentResourceTable = 0;
     U64 m_persistentSamplerTable = 0;
@@ -257,8 +269,10 @@ public:
 
     // Host visible memory which is only valid for the active frame. Thread safe.
     virtual TransientAllocation allocateTransient(VkDeviceSize sizeBytes, VkDeviceSize alignment);
+    AccelerationBuildBuffer allocateAccelerationBuildBuffer(VkDeviceSize sizeBytes, VkDeviceSize alignment, bool hostVisible);
 
 private:
+    void releaseAccelerationBuildBuffers(Frame& frame);
 
     uint currentFrameIndex() const { return m_currentFrameIndex; }
 

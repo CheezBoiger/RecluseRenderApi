@@ -12,6 +12,7 @@ namespace RenderApi {
 namespace Vulkan {
 
 class VulkanResource;
+class VulkanAccelerationStructure;
 
 typedef struct Descriptor
 {
@@ -23,6 +24,7 @@ typedef struct Descriptor
     ResourceFormat format;
     ViewHandle handle;
     VulkanResource* resource;
+    VulkanAccelerationStructure* accelerationStructure;
 
     template<typename Type>
     Type getAs() const { return reinterpret_cast<Type>(handle); }
@@ -58,6 +60,7 @@ public:
         uint numStorageBuffers;
         uint numSamplers;
         uint maxSets;
+        uint numAccelerationStructures = 0;
     };
 
     DescriptorPool()

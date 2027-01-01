@@ -116,7 +116,7 @@ Bool PipelineSystem::destroyPipeline(VkDevice device, PipelineId id)
 static bool createRayShaderTable(VkDevice device, VkPhysicalDevice physical, const PipelineDescription::Data& desc, PipelineData& data)
 {
     const auto getHandles = reinterpret_cast<PFN_vkGetRayTracingShaderGroupHandlesKHR>(vkGetDeviceProcAddr(device, "vkGetRayTracingShaderGroupHandlesKHR"));
-    const auto getAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(vkGetDeviceProcAddr(device, "vkGetBufferDeviceAddress"));
+    const auto getAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddressKHR>(vkGetDeviceProcAddr(device, "vkGetBufferDeviceAddressKHR"));
     if (!getHandles || !getAddress) return false;
     VkPhysicalDeviceRayTracingPipelinePropertiesKHR rayProperties = {};
     rayProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;

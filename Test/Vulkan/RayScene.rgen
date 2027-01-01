@@ -1,0 +1,83 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D outputImage;
+layout(set = 0, binding = 2, std430) buffer Results { uint metadata[]; } results;
+
+struct Payload {
+	vec3 normal;
+	float distance;
+	uint instanceId;
+};
+layout(location = 0) rayPayloadEXT Payload payload;
+
+vec3 objectColor(uint id)
+{
+	if (id == 1u) return vec3(0.55, 0.57, 0.60);
+	if (id == 2u) return vec3(0.85, 0.20, 0.16);
+	if (id == 3u) return vec3(0.90, 0.53, 0.12);
+	if (id == 4u) return vec3(0.16, 0.48, 0.90);
+	if (id == 5u) return vec3(0.18, 0.75, 0.40);
+	if (id == 6u) return vec3(0.67, 0.26, 0.82);
+	if (id == 7u) return vec3(0.12, 0.72, 0.74);
+	return vec3(0.8);
+}
+
+void main()
+{
+	const vec3 camera = vec3(0.0, 5.0, -12.0);
+	const vec3 target = vec3(0.0, 0.4, 0.0);
+	const vec3 light = vec3(-3.0, 8.0, -4.0);
+	const float tanHalfFov = 0.466307658; // 50-degree vertical field of view
+	vec2 size = vec2(gl_LaunchSizeEXT.xy);
+	vec2 screen = (vec2(gl_LaunchIDEXT.xy) + vec2(0.5)) / size * 2.0 - 1.0;
+	float aspect = size.x / size.y;
+	vec3 forward = normalize(target - camera);
+	vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), forward));
+	vec3 up = cross(forward, right);
+	float scale = tanHalfFov * max(1.0, 1.0 / aspect);
+	vec3 direction = normalize(forward + right * screen.x * aspect * scale
+							   - up * screen.y * scale);
+
+	payload.instanceId = 0u;
+	traceRayEXT(scene, gl_RayFlagsOpaqueEXT, 0xff, 0, 0, 0,
+				camera, 0.001, direction, 1000.0, 0);
+
+	uint id = payload.instanceId;
+	uint shadow = 0u;
+	uint diffuseByte = 0u;
+	vec3 color = vec3(0.12, 0.18, 0.28);
+	if (id != 0u) {
+		vec3 normal = normalize(payload.normal);
+		vec3 position = camera + direction * payload.distance;
+		vec3 toLight = light - position;
+		float lightDistance = length(toLight);
+		vec3 lightDirection = toLight / lightDistance;
+		float diffuse = max(dot(normal, lightDirection), 0.0);
+		if (diffuse > 0.0 && lightDistance > 0.002) {
+			vec3 shadowOrigin = position + normal * 0.001;
+			vec3 shadowVector = light - shadowOrigin;
+			float shadowDistance = length(shadowVector);
+			// A hit leaves this value unchanged; the miss shader clears it.
+			payload.instanceId = 1u;
+			traceRayEXT(scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT |
+						gl_RayFlagsSkipClosestHitShaderEXT, 0xff, 0, 0, 0,
+						shadowOrigin, 0.0001, shadowVector / shadowDistance,
+						shadowDistance - 0.0001, 0);
+			shadow = payload.instanceId;
+		}
+		float litDiffuse = shadow != 0u ? 0.0 : diffuse;
+		float specular = 0.0;
+		if (litDiffuse > 0.0) {
+			vec3 reflected = reflect(-lightDirection, normal);
+			specular = pow(max(dot(reflected, -direction), 0.0), 32.0);
+		}
+		color = objectColor(id) * (0.16 + 0.84 * litDiffuse) + vec3(0.3 * specular);
+		diffuseByte = uint(round(clamp(litDiffuse, 0.0, 1.0) * 255.0));
+	}
+
+	imageStore(outputImage, ivec2(gl_LaunchIDEXT.xy), vec4(color, 1.0));
+	uint index = gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x;
+	results.metadata[index] = (id & 0xffu) | (shadow << 8) | (diffuseByte << 16);
+}

@@ -68,6 +68,12 @@ for small heaps). Large resources, and those for which the driver asks for it,
 get a dedicated allocation. Buddy allocation rounds sizes up to a power of two.
 Host-visible blocks stay persistently mapped.
 
+On a Vulkan device created with ray tracing enabled,
+`ResourceUsage_AccelerationStructureBuildInput` creates a buffer with the
+device-address and build-input usage required for acceleration-structure
+builds. Such buffers use separate address-capable memory blocks (or dedicated
+allocations). The usage is rejected when ray tracing is disabled.
+
 Host-visible memory is always coherent, so no flushing or invalidation is
 needed. To read what the GPU wrote, wait for the frame to finish before reading
 the mapped pointer. The backend records the barrier which makes those writes
@@ -127,9 +133,103 @@ For Vulkan ray generation, enable ray tracing on the device, bind a ray-tracing
 pipeline and its resource tables, transition resources, and call `dispatchRays` on
 a compute-capable queue. The pipeline owns a shader binding table with one raygen
 record and optional single miss and hit records matching its shader description.
-Keep the pipeline and referenced resources alive until GPU use completes. Acceleration
-structure creation and binding, multiple shader records, and callable shaders are not
-currently exposed by the renderer API.
+Keep the pipeline and referenced resources alive until GPU use completes. Multiple shader
+records and callable shaders are not currently exposed by the renderer API.
+
+### Acceleration structures
+
+With ray tracing enabled, create a BLAS from one or more
+`AccelerationStructureTriangles` descriptions and create a TLAS with an instance
+capacity. Record their builds on a primary graphics or compute command list
+outside a render pass. The BLAS build must precede the TLAS build, and the TLAS
+build must precede ray dispatch. Bind the TLAS `asView()` as a
+`DescriptorType_ShaderResource` with dimension
+`ResourceViewDimension_RayTraceAccelerationStructure`, using either normal or
+persistent resource tables. BLASes cannot be bound as shader resources.
+
+For example (error handling and the ray pipeline setup are omitted):
+
+```cpp
+AccelerationStructureTriangles triangles = {};
+triangles.vertices = vertexBuffer; // Created with AccelerationStructureBuildInput usage.
+triangles.vertexStrideBytes = 12;
+triangles.vertexCount = vertexCount;
+triangles.flags = AccelerationStructureGeometryFlags_Opaque;
+
+AccelerationStructureDescription bottom = {};
+bottom.flags = AccelerationStructureBuildFlags_AllowUpdate;
+bottom.geometries = &triangles;
+bottom.geometryCount = 1;
+AccelerationStructure* blas = device->createAccelerationStructure(bottom);
+
+AccelerationStructureDescription top = {};
+top.type = AccelerationStructureType_TopLevel;
+top.flags = AccelerationStructureBuildFlags_AllowUpdate;
+top.maxInstanceCount = 1;
+AccelerationStructure* tlas = device->createAccelerationStructure(top);
+
+AccelerationStructureInstance instance = {};
+instance.bottomLevel = blas;
+instance.transform[0][0] = instance.transform[1][1] = instance.transform[2][2] = 1.0f;
+instance.instanceId = 1;
+commandList.buildBottomLevelAccelerationStructure(blas, &triangles, 1);
+commandList.buildTopLevelAccelerationStructure(tlas, &instance, 1);
+ResourceView views[] = {tlas->asView()};
+commandList.bindPipeline(rayPipeline);
+commandList.bindResourceTable(views, sizeof(views));
+commandList.dispatchRays(width, height, 1);
+```
+
+Geometry buffers must have `ResourceUsage_AccelerationStructureBuildInput`.
+Vulkan currently supports `ResourceFormat_R32G32B32_Float` positions, a
+four-byte-aligned stride of at least 12 bytes, and either non-indexed triangles
+or 16- or 32-bit indices. Counts must form complete triangles; indexed values
+must be less than the supplied vertex count. Offsets and ranges must fit their
+buffers and meet element alignment requirements. Creation fixes geometry order,
+format, stride, index mode, flags, and maximum counts. Rebuilds can use smaller
+counts within those capacities.
+
+TLAS instances use a row-major 3x4 object-to-world transform, a BLAS reference,
+an 8-bit visibility mask, a 24-bit instance ID and hit-group offset, and instance
+flags. Each instance must refer to a built BLAS on the same device. The instance
+array and geometry descriptions are copied into command-list storage when
+recorded; buffers, structures and views remain caller-owned.
+Builds currently require at least one geometry or instance.
+
+Set `AccelerationStructureBuildFlags_AllowUpdate` at creation to permit in-place
+updates. An update requires an earlier successful build and must preserve the
+geometry count and ordering, primitive counts, vertex counts, formats, flags,
+and index buffers and offsets; the indexed topology and index contents must not
+change. A TLAS update must preserve the instance count and active/inactive status.
+Rebuild instead when these conditions are not met. If BLAS contents change,
+update or rebuild dependent TLASes before tracing them.
+
+The backend allocates frame-owned instance upload and scratch buffers and inserts
+build dependencies within a queue, including BLAS-to-TLAS and build-to-ray
+barriers. This does not synchronize different queues: callers must establish
+cross-queue execution and memory dependencies. A BLAS built in one list cannot
+be first consumed by a different list in the same `submitCommandLists` call;
+record dependent builds in one list or submit them separately in order.
+Do not write input buffers concurrently with GPU reads or update a structure
+while earlier GPU work uses it. Keep each BLAS alive for as long as any TLAS
+that references it may be used, and keep all inputs, structures, views, and
+tables alive through command encoding and GPU completion. Freeing a Vulkan
+acceleration structure is rejected while a frame is in flight or a persistent
+table references its view. Other backends report unsupported.
+
+`VulkanAccelerationInputTest.BuildsBindsAndUpdatesTriangleScene` exercises
+construction, table binding, tracing, and in-place updates. Its shader arrays
+can be regenerated with `glslc --target-env=vulkan1.1 --target-spv=spv1.4 -mfmt=c`
+for `AccelerationStructureTest.rgen`, `.rmiss`, and `.rchit`.
+
+`VulkanPipelineTest.RayTracedPrimitivesCastShadows` builds indexed box, sphere,
+torus, and plane BLASes, instances them in a TLAS, and displays a ray-traced
+Phong-lit scene. It reads back hit IDs and pixels and updates the TLAS to check
+that removing the objects removes their shadows. It requires a working window
+system, Vulkan validation, and ray-tracing support. Run it with
+`RecluseRenderApiTest.exe --gtest_filter=VulkanPipelineTest.RayTracedPrimitivesCastShadows`.
+Regenerate `RaySceneRgen.inc`, `RaySceneRmiss.inc`, and `RaySceneRchit.inc` from
+the corresponding `RayScene` shader sources using the same `glslc` options above.
 
 The `VulkanPipelineTest.RotatingIndexedBox` test displays a depth-tested rotating box for
 three seconds and checks indexed draws and depth occlusion with offscreen GPU readback. Run

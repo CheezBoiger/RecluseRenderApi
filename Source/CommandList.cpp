@@ -182,6 +182,57 @@ void CommandList::dispatchRays(U32 width, U32 height, U32 depth)
     m_primaryChunk.sizeBytes += CommandHeader::dataSize<DispatchCommand>();
 }
 
+ResultCode CommandList::recordAccelerationStructureBuild(AccelerationStructure* destination, const void* input,
+    U32 count, U32 elementSize, U16 alignment, Bool topLevel, Bool update)
+{
+    if (m_status != CommandListStatus_Recording || m_primaryChunk.type != CommandType_Primary ||
+        isInRenderPass() || !destination || !input || !count ||
+        U64(count) * elementSize > std::numeric_limits<U32>::max())
+    {
+        R_ERROR("RenderApi", "Invalid acceleration structure build command.");
+        return RecluseResult_InvalidArgs;
+    }
+    const U64 bytes = U64(count) * elementSize;
+    void* snapshot = m_resourceAllocator.allocate(bytes, alignment);
+    if (!snapshot)
+    {
+        R_ERROR("RenderApi", "Failed to allocate acceleration structure build input snapshot.");
+        return RecluseResult_Failed;
+    }
+    std::memcpy(snapshot, input, static_cast<size_t>(bytes));
+    CommandHeader* header = static_cast<CommandHeader*>(
+        m_commandAllocator.allocate(CommandHeader::dataSize<BuildAccelerationStructureCommand>(), 1u));
+    if (!header)
+    {
+        R_ERROR("RenderApi", "Failed to allocate acceleration structure build command.");
+        return RecluseResult_Failed;
+    }
+    header->opcode = CommandOpcode_BuildAccelerationStructure;
+    header->size = sizeof(BuildAccelerationStructureCommand);
+    auto* command = CommandHeader::dataOffset<BuildAccelerationStructureCommand>(header);
+    command->destination = destination;
+    command->input = snapshot;
+    command->count = count;
+    command->topLevel = topLevel;
+    command->update = update;
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<BuildAccelerationStructureCommand>();
+    return RecluseResult_Ok;
+}
+
+ResultCode CommandList::buildBottomLevelAccelerationStructure(AccelerationStructure* destination,
+    const AccelerationStructureTriangles* geometries, U32 geometryCount, Bool update)
+{
+    return recordAccelerationStructureBuild(destination, geometries, geometryCount,
+        sizeof(*geometries), alignof(AccelerationStructureTriangles), false, update);
+}
+
+ResultCode CommandList::buildTopLevelAccelerationStructure(AccelerationStructure* destination,
+    const AccelerationStructureInstance* instances, U32 instanceCount, Bool update)
+{
+    return recordAccelerationStructureBuild(destination, instances, instanceCount,
+        sizeof(*instances), alignof(AccelerationStructureInstance), true, update);
+}
+
 void CommandList::bindResourceTable(void* resourceTablePtr, uint sizeBytes, Instance instance)
 {
     void* snapshot = nullptr;

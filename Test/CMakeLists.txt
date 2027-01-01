@@ -7,6 +7,8 @@ find_package(Vulkan REQUIRED)
 
 set(RECLUSE_TEST_FILES 
 	${CMAKE_CURRENT_SOURCE_DIR}/Vulkan/VulkanTest.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/Vulkan/VulkanAccelerationInputTest.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/AccelerationStructureCommandTest.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/CommandListTest.cpp)
 
 # Grab the gtest system.
@@ -39,6 +41,7 @@ target_include_directories(${RECLUSE_TEST_NAME} PUBLIC ${RECLUSE_RENDER_API_INCL
 target_link_libraries(${RECLUSE_TEST_NAME} PUBLIC 
 	${RECLUSE_RENDER_API_NAME}
 	RecluseVulkan
+	Vulkan::Vulkan
 	${RECLUSE_FRAMEWORK_BUILD_PATH}/Lib/RecluseFramework.lib
 	${RECLUSE_RENDER_API_LIBS}
 	PRIVATE gmock_main)

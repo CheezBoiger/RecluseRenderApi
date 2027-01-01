@@ -34,6 +34,7 @@ public:
     uint32_t        getApiVersionMajor() const { return VK_VERSION_MAJOR(m_vulkanApiVersion); }
     uint32_t        getApiVersionMinor() const { return VK_VERSION_MINOR(m_vulkanApiVersion); }
     uint32_t        getApiVersionPatch() const { return VK_VERSION_PATCH(m_vulkanApiVersion); }
+    VkInstance      getInstance() const { return m_instance; }
 
     VkSurfaceKHR    makeSurface(WindowHandle handle);
 

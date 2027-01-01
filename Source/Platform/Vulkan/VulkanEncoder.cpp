@@ -11,6 +11,7 @@
 
 #include <array>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace Recluse {
@@ -37,6 +38,7 @@ VkResult VulkanCommandListEncoder::encode(const CommandStreamChunk& chunk, State
         table[CommandOpcode_Dispatch] = &VulkanCommandListEncoder::encodeDispatch;
         table[CommandOpcode_DispatchMesh] = &VulkanCommandListEncoder::encodeDispatchMesh;
         table[CommandOpcode_DispatchRays] = &VulkanCommandListEncoder::encodeDispatchRays;
+        table[CommandOpcode_BuildAccelerationStructure] = &VulkanCommandListEncoder::encodeBuildAccelerationStructure;
         table[CommandOpcode_DrawInstanced] = &VulkanCommandListEncoder::encodeDraw;
         table[CommandOpcode_DrawIndexedInstanced] = &VulkanCommandListEncoder::encodeDrawIndexed;
         table[CommandOpcode_BindVertexBuffer] = &VulkanCommandListEncoder::encodeBindVertexBuffer;
@@ -66,6 +68,272 @@ VkResult VulkanCommandListEncoder::encode(const CommandStreamChunk& chunk, State
         address += CommandHeader::packetSizeBytes(header);
     }
     return VK_SUCCESS;
+}
+
+void VulkanCommandListEncoder::encodeBuildAccelerationStructure(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
+{
+    const auto* command = reinterpret_cast<const BuildAccelerationStructureCommand*>(address + sizeof(CommandHeader));
+    auto fail = [&]() {
+        R_ERROR("Vulkan", "Invalid acceleration structure build or update.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+    };
+    auto* destination = tracker.device.findAccelerationStructure(command->destination);
+    if (!destination || chunk.type != CommandType_Primary || m_isInRenderPass ||
+        command->topLevel != (destination->type == AccelerationStructureType_TopLevel) ||
+        !command->input || !command->count)
+    {
+        fail();
+        return;
+    }
+    U32 queueCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(tracker.device.getAdapter()->get(), &queueCount, nullptr);
+    std::vector<VkQueueFamilyProperties> queues(queueCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(tracker.device.getAdapter()->get(), &queueCount, queues.data());
+    if (tracker.queueFamilyIndex >= queueCount || !(queues[tracker.queueFamilyIndex].queueFlags & VK_QUEUE_COMPUTE_BIT))
+    {
+        fail();
+        return;
+    }
+    const auto buildFunction = reinterpret_cast<PFN_vkCmdBuildAccelerationStructuresKHR>(
+        vkGetDeviceProcAddr(m_device, "vkCmdBuildAccelerationStructuresKHR"));
+    const auto getBufferAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddressKHR>(
+        vkGetDeviceProcAddr(m_device, "vkGetBufferDeviceAddressKHR"));
+    if (!buildFunction || !getBufferAddress)
+    {
+        fail();
+        return;
+    }
+    const auto priorState = [&](VulkanAccelerationStructure* structure, AccelerationBuildState& state) {
+        auto local = m_buildStates.find(structure);
+        if (local != m_buildStates.end())
+        {
+            state = local->second;
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(structure->stateMutex);
+        if (!structure->built)
+            return false;
+        state = structure->buildState;
+        return true;
+    };
+    AccelerationBuildState previous;
+    if (command->update &&
+        (!(destination->flags & AccelerationStructureBuildFlags_AllowUpdate) || !priorState(destination, previous)))
+    {
+        fail();
+        return;
+    }
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR properties = {};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 physicalProperties = {};
+    physicalProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    physicalProperties.pNext = &properties;
+    vkGetPhysicalDeviceProperties2(tracker.device.getAdapter()->get(), &physicalProperties);
+    std::vector<VkAccelerationStructureGeometryKHR> geometries(command->topLevel ? 1 : command->count);
+    std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges(geometries.size());
+    AccelerationBuildState current;
+    if (command->topLevel)
+    {
+        if (command->count > destination->maxInstanceCount)
+        {
+            fail();
+            return;
+        }
+        const auto* instances = static_cast<const AccelerationStructureInstance*>(command->input);
+        const VkDeviceSize bytes = VkDeviceSize(command->count) * sizeof(VkAccelerationStructureInstanceKHR);
+        AccelerationBuildBuffer upload = tracker.frameProcess.allocateAccelerationBuildBuffer(bytes, 16, true);
+        if (!upload.buffer)
+        {
+            fail();
+            return;
+        }
+        auto* nativeInstances = static_cast<VkAccelerationStructureInstanceKHR*>(upload.mappedData);
+        for (U32 i = 0; i < command->count; ++i)
+        {
+            const auto& input = instances[i];
+            auto* bottom = tracker.device.findAccelerationStructure(input.bottomLevel);
+            AccelerationBuildState ignored;
+            const U32 allowedFlags = AccelerationStructureInstanceFlags_DisableTriangleCulling |
+                AccelerationStructureInstanceFlags_FlipTriangleFacing | AccelerationStructureInstanceFlags_ForceOpaque |
+                AccelerationStructureInstanceFlags_ForceNonOpaque;
+            if (!bottom || bottom->type != AccelerationStructureType_BottomLevel || !priorState(bottom, ignored) ||
+                input.instanceId > 0xffffff || input.hitGroupOffset > 0xffffff || input.mask > 0xff ||
+                (input.flags & ~allowedFlags) ||
+                ((input.flags & AccelerationStructureInstanceFlags_ForceOpaque) &&
+                 (input.flags & AccelerationStructureInstanceFlags_ForceNonOpaque)))
+            {
+                fail();
+                return;
+            }
+            VkAccelerationStructureInstanceKHR instance = {};
+            for (U32 row = 0; row < 3; ++row)
+                for (U32 column = 0; column < 4; ++column)
+                {
+                    if (!std::isfinite(input.transform[row][column]))
+                    {
+                        fail();
+                        return;
+                    }
+                    instance.transform.matrix[row][column] = input.transform[row][column];
+                }
+            instance.instanceCustomIndex = input.instanceId;
+            instance.mask = input.mask;
+            instance.instanceShaderBindingTableRecordOffset = input.hitGroupOffset;
+            if (input.flags & AccelerationStructureInstanceFlags_DisableTriangleCulling)
+                instance.flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            if (input.flags & AccelerationStructureInstanceFlags_FlipTriangleFacing)
+                instance.flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR;
+            if (input.flags & AccelerationStructureInstanceFlags_ForceOpaque)
+                instance.flags |= VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+            if (input.flags & AccelerationStructureInstanceFlags_ForceNonOpaque)
+                instance.flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+            instance.accelerationStructureReference = bottom->address;
+            nativeInstances[i] = instance;
+        }
+        auto& geometry = geometries[0];
+        geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+        geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        geometry.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+        geometry.geometry.instances.data.deviceAddress = upload.address;
+        ranges[0].primitiveCount = command->count;
+        current.primitiveCounts.push_back(command->count);
+    }
+    else
+    {
+        if (command->count != destination->geometries.size())
+        {
+            fail();
+            return;
+        }
+        const auto* inputs = static_cast<const AccelerationStructureTriangles*>(command->input);
+        for (U32 i = 0; i < command->count; ++i)
+        {
+            const auto& input = inputs[i];
+            const auto& capacity = destination->geometries[i];
+            if (!tracker.device.ownsResource(input.vertices, tracker.frameSerial) ||
+                (input.indices && !tracker.device.ownsResource(input.indices, tracker.frameSerial)) ||
+                !!input.indices != !!capacity.indices || input.vertexCount < 3 ||
+                input.vertexCount > capacity.vertexCount || input.vertexStrideBytes != capacity.vertexStrideBytes ||
+                input.vertexFormat != capacity.vertexFormat || input.flags != capacity.flags ||
+                (input.indices && (input.indexType != capacity.indexType || !input.indexCount ||
+                                   input.indexCount > capacity.indexCount)) ||
+                (!input.indices && (input.indexCount || input.indexOffsetBytes)))
+            {
+                fail();
+                return;
+            }
+            auto* vertices = static_cast<VulkanResource*>(input.vertices);
+            const U64 vertexBytes = U64(input.vertexCount - 1) * input.vertexStrideBytes + 12;
+            if (!vertices->isBuffer() || !(vertices->getDescription().usage & ResourceUsage_AccelerationStructureBuildInput) ||
+                (input.vertexOffsetBytes & 3) || input.vertexOffsetBytes > vertices->getWidth() ||
+                vertexBytes > vertices->getWidth() - input.vertexOffsetBytes)
+            {
+                fail();
+                return;
+            }
+            const U32 elementCount = input.indices ? input.indexCount : input.vertexCount;
+            if (elementCount % 3)
+            {
+                fail();
+                return;
+            }
+            VkBufferDeviceAddressInfo vertexAddress = {};
+            vertexAddress.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+            vertexAddress.buffer = vertices->getAs<VkBuffer>();
+            const VkDeviceAddress vertexBase = getBufferAddress(m_device, &vertexAddress);
+            if (!vertexBase)
+            {
+                fail();
+                return;
+            }
+            auto& geometry = geometries[i];
+            geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+            geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            if (input.flags & AccelerationStructureGeometryFlags_Opaque) geometry.flags |= VK_GEOMETRY_OPAQUE_BIT_KHR;
+            if (input.flags & AccelerationStructureGeometryFlags_NoDuplicateAnyHit) geometry.flags |= VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
+            auto& triangles = geometry.geometry.triangles;
+            triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+            triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            triangles.vertexData.deviceAddress = vertexBase + input.vertexOffsetBytes;
+            triangles.vertexStride = input.vertexStrideBytes;
+            triangles.maxVertex = input.vertexCount - 1;
+            triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+            if (input.indices)
+            {
+                auto* indices = static_cast<VulkanResource*>(input.indices);
+                const U32 elementSize = input.indexType == IndexType_Unsigned16 ? 2 : 4;
+                const U64 indexBytes = U64(input.indexCount) * elementSize;
+                if (!indices->isBuffer() || !(indices->getDescription().usage & ResourceUsage_AccelerationStructureBuildInput) ||
+                    input.indexOffsetBytes % elementSize || input.indexOffsetBytes > indices->getWidth() ||
+                    indexBytes > indices->getWidth() - input.indexOffsetBytes)
+                {
+                    fail();
+                    return;
+                }
+                VkBufferDeviceAddressInfo indexAddress = {};
+                indexAddress.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+                indexAddress.buffer = indices->getAs<VkBuffer>();
+                const VkDeviceAddress indexBase = getBufferAddress(m_device, &indexAddress);
+                if (!indexBase)
+                {
+                    fail();
+                    return;
+                }
+                triangles.indexType = elementSize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+                triangles.indexData.deviceAddress = indexBase + input.indexOffsetBytes;
+            }
+            ranges[i].primitiveCount = elementCount / 3;
+            current.primitiveCounts.push_back(ranges[i].primitiveCount);
+            current.vertexCounts.push_back(input.vertexCount);
+            current.indexBuffers.push_back(input.indices);
+            current.indexOffsets.push_back(input.indices ? input.indexOffsetBytes : 0);
+        }
+    }
+    if (command->update && (previous.primitiveCounts != current.primitiveCounts ||
+                            previous.vertexCounts != current.vertexCounts ||
+                            previous.indexBuffers != current.indexBuffers ||
+                            previous.indexOffsets != current.indexOffsets))
+    {
+        fail();
+        return;
+    }
+    const VkDeviceSize scratchSize = command->update ? destination->updateScratchSize : destination->buildScratchSize;
+    AccelerationBuildBuffer scratch = tracker.frameProcess.allocateAccelerationBuildBuffer(
+        scratchSize, properties.minAccelerationStructureScratchOffsetAlignment, false);
+    if (!scratch.buffer)
+    {
+        fail();
+        return;
+    }
+    flushBarriers(tracker);
+    VkMemoryBarrier before = {};
+    before.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+        VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(tracker.commandbuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &before, 0, nullptr, 0, nullptr);
+    VkAccelerationStructureBuildGeometryInfoKHR info = {};
+    info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    info.type = command->topLevel ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    if (destination->flags & AccelerationStructureBuildFlags_AllowUpdate) info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    if (destination->flags & AccelerationStructureBuildFlags_PreferFastBuild) info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    if (destination->flags & AccelerationStructureBuildFlags_PreferFastTrace) info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    info.mode = command->update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    info.srcAccelerationStructure = command->update ? destination->handle : VK_NULL_HANDLE;
+    info.dstAccelerationStructure = destination->handle;
+    info.geometryCount = static_cast<U32>(geometries.size());
+    info.pGeometries = geometries.data();
+    info.scratchData.deviceAddress = scratch.address;
+    const VkAccelerationStructureBuildRangeInfoKHR* rangePointer = ranges.data();
+    buildFunction(tracker.commandbuffer, 1, &info, &rangePointer);
+    VkMemoryBarrier after = {};
+    after.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    after.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    after.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(tracker.commandbuffer, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
+    m_buildStates[destination] = std::move(current);
 }
 
 void VulkanCommandListEncoder::encodeBegin(const CommandStreamChunk& chunk, UPtr, StateTracker& tracker)
@@ -488,6 +756,8 @@ bool VulkanCommandListEncoder::bindDescriptors(StateTracker& tracker)
                 poolDescription.numStorageImages += binding.descriptorCount; break;
             case VK_DESCRIPTOR_TYPE_SAMPLER:
                 poolDescription.numSamplers += binding.descriptorCount; break;
+            case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+                poolDescription.numAccelerationStructures += binding.descriptorCount; break;
             default: break;
         }
     }
@@ -496,6 +766,34 @@ bool VulkanCommandListEncoder::bindDescriptors(StateTracker& tracker)
         R_ERROR("Vulkan", "Descriptor table size does not match the bound pipeline layout.");
         m_result = VK_ERROR_INITIALIZATION_FAILED;
         return false;
+    }
+    for (uint i = 0; i < layout.numBinds(); ++i)
+    {
+        const auto binding = layout.getBind(i);
+        if (binding.dimension != ResourceViewDimension_RayTraceAccelerationStructure)
+            continue;
+        for (uint element = 0; element < binding.descriptorCount; ++element)
+        {
+            const Descriptor* descriptor = tracker.device.findResourceView(
+                m_resourceTable[binding.tableOffset + element], tracker.frameSerial);
+            if (!descriptor || !descriptor->accelerationStructure)
+            {
+                R_ERROR("Vulkan", "Acceleration structure descriptor is invalid.");
+                m_result = VK_ERROR_INITIALIZATION_FAILED;
+                return false;
+            }
+            auto* structure = descriptor->accelerationStructure;
+            if (m_buildStates.find(structure) == m_buildStates.end())
+            {
+                std::lock_guard<std::mutex> lock(structure->stateMutex);
+                if (!structure->built)
+                {
+                    R_ERROR("Vulkan", "Cannot use an acceleration structure before it has been built.");
+                    m_result = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+            }
+        }
     }
 
     const bool persistent = (resourceCount == 0 || m_persistentResourceTable) &&
@@ -508,6 +806,8 @@ bool VulkanCommandListEncoder::bindDescriptors(StateTracker& tracker)
     poolDescription.numSampledImages = std::max(minimumPoolSize, poolDescription.numSampledImages);
     poolDescription.numStorageImages = std::max(minimumPoolSize, poolDescription.numStorageImages);
     poolDescription.numSamplers = std::max(minimumPoolSize, poolDescription.numSamplers);
+    if (poolDescription.numAccelerationStructures)
+        poolDescription.numAccelerationStructures = std::max(minimumPoolSize, poolDescription.numAccelerationStructures);
     VulkanDevice::PersistentDescriptorKey cacheKey;
     std::unique_lock<std::mutex> cacheLock(tracker.device.persistentDescriptorMutex(), std::defer_lock);
     if (persistent)
@@ -569,9 +869,13 @@ bool VulkanCommandListEncoder::bindDescriptors(StateTracker& tracker)
     std::vector<VkWriteDescriptorSet> writes;
     std::vector<VkDescriptorBufferInfo> buffers;
     std::vector<VkDescriptorImageInfo> images;
+    std::vector<VkAccelerationStructureKHR> accelerationStructures;
+    std::vector<VkWriteDescriptorSetAccelerationStructureKHR> accelerationWrites;
     writes.reserve(resourceCount + samplerCount);
     buffers.reserve(resourceCount);
     images.reserve(resourceCount + samplerCount);
+    accelerationStructures.reserve(resourceCount);
+    accelerationWrites.reserve(resourceCount);
     const VkPhysicalDeviceLimits limits = VulkanAdapter::gatherProperties(tracker.device.getAdapter()->get()).limits;
     for (uint i = 0; i < layout.numBinds(); ++i)
     {
@@ -617,14 +921,26 @@ bool VulkanCommandListEncoder::bindDescriptors(StateTracker& tracker)
                 const Descriptor* descriptor = tracker.device.findResourceView(m_resourceTable[binding.tableOffset + element], tracker.frameSerial);
                 const ResourceViewType expected = binding.type == DescriptorType_ConstantBuffer ? ResourceViewType_ConstantBuffer :
                     binding.type == DescriptorType_ShaderResource ? ResourceViewType_ShaderResource : ResourceViewType_UnorderedAccess;
-                if (!descriptor || !descriptor->resource || descriptor->resource->getDevice() != m_device ||
-                    descriptor->viewType != expected || descriptor->dimension != binding.dimension)
+                if (!descriptor || descriptor->viewType != expected || descriptor->dimension != binding.dimension ||
+                    (!descriptor->resource && !descriptor->accelerationStructure) ||
+                    (descriptor->resource && descriptor->resource->getDevice() != m_device) ||
+                    (descriptor->accelerationStructure && descriptor->accelerationStructure->device != m_device))
                 {
                     R_ERROR("Vulkan", "Descriptor table contains an incompatible resource view.");
                     m_result = VK_ERROR_INITIALIZATION_FAILED;
                     return false;
                 }
-                if (descriptor->resource->isBuffer())
+                if (descriptor->accelerationStructure)
+                {
+                    accelerationStructures.push_back(descriptor->accelerationStructure->handle);
+                    VkWriteDescriptorSetAccelerationStructureKHR accelerationWrite = {};
+                    accelerationWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
+                    accelerationWrite.accelerationStructureCount = 1;
+                    accelerationWrite.pAccelerationStructures = &accelerationStructures.back();
+                    accelerationWrites.push_back(accelerationWrite);
+                    write.pNext = &accelerationWrites.back();
+                }
+                else if (descriptor->resource->isBuffer())
                 {
                     BufferView view = {};
                     std::memcpy(&view, &descriptor->handle, sizeof(view));
