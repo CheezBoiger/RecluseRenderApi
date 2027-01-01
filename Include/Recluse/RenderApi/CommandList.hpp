@@ -146,7 +146,7 @@ public:
     void beginRenderPass();
     void endRenderPass();
 
-    void bindPipeline(Pipeline* pipeline);
+    void bindPipeline(const Pipeline& pipeline);
 
     // Buffers must have the corresponding usage and remain alive through encoding and GPU use.
     void bindVertexBuffer(U32 binding, Resource* buffer, U64 offsetBytes = 0);

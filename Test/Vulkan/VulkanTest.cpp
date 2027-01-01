@@ -482,7 +482,7 @@ TEST_F(VulkanPipelineTest, DeviceReleaseRetiresOwnedFrameAndDescriptorResources)
     memory_arena arena(R_MB(16));
     CommandList list(arena);
     list.begin();
-    list.bindPipeline(&pipeline);
+    list.bindPipeline(pipeline);
     list.bindResourceTable(table);
     list.dispatch(1, 1, 1);
     list.end();
@@ -585,14 +585,14 @@ TEST_F(VulkanPipelineTest, DispatchReadsDescriptorTable)
     memory_arena arena(R_MB(16));
     CommandList list(arena);
     list.begin({ CommandType_Primary, Instance_Static });
-    list.bindPipeline(&pipeline);
+    list.bindPipeline(pipeline);
     list.bindResourceTable(views, sizeof(views));
     list.dispatch(1, 1, 1);
     views[0] = secondInput->asCbv(0, 16);
     views[1] = views[0];
     views[2] = secondOutput->asView(outputView);
     list.bindResourceTable(views, sizeof(views));
-    list.bindPipeline(&extendedPipeline);
+    list.bindPipeline(extendedPipeline);
     list.bindSamplerTable(&sampler, sizeof(sampler));
     list.dispatch(1, 1, 1);
     list.end();
@@ -673,7 +673,7 @@ TEST_F(VulkanPipelineTest, GrowsTransientDescriptorPools)
     memory_arena arena(R_MB(16));
     CommandList list(arena);
     list.begin();
-    list.bindPipeline(&pipeline);
+    list.bindPipeline(pipeline);
     for (uint i = 0; i < count; ++i)
     {
         ResourceView views[] = { inputView, inputView, outputs[i]->asView(outputView) };
@@ -725,7 +725,7 @@ TEST_F(VulkanPipelineTest, RejectInvalidDescriptorViewDuringEncoding)
     CommandList list(arena);
     ResourceView views[] = { 1, 2, 3 };
     list.begin();
-    list.bindPipeline(&pipeline);
+    list.bindPipeline(pipeline);
     list.bindResourceTable(views, sizeof(views));
     list.dispatch(1, 1, 1);
     list.end();
@@ -757,7 +757,7 @@ TEST_F(VulkanPipelineTest, RejectsInvalidTableSnapshotsInsteadOfReusingPreviousB
         if (mode)
             list.reset();
         list.begin();
-        list.bindPipeline(&pipeline);
+        list.bindPipeline(pipeline);
         ResourceView resource = 1;
         SamplerId sampler = 1;
         if (mode == 0)
@@ -850,7 +850,7 @@ TEST_F(VulkanPipelineTest, RetiresMultipleQueueSubmissions)
             ResourceView views[] = { inputView, inputView, outputs[frame * 2 + queue]->asView(viewDescription) };
             ASSERT_NE(views[2], 0u);
             lists[queue]->begin();
-            lists[queue]->bindPipeline(&pipeline);
+            lists[queue]->bindPipeline(pipeline);
             if (frame % 2 == 0)
                 lists[queue]->bindResourceTable(persistentTables[frame * 2 + queue]);
             else
@@ -1167,11 +1167,11 @@ TEST_F(VulkanPipelineTest, DispatchWritesAndSamplesImage)
         if (frame) list.reset();
         list.begin();
         list.transition(texture, ResourceState_UnorderedAccess);
-        list.bindPipeline(&writePipeline);
+        list.bindPipeline(writePipeline);
         list.bindResourceTable(&writeView, sizeof(writeView));
         list.dispatch(1, 1, 1);
         list.transition(texture, ResourceState_ShaderResource);
-        list.bindPipeline(&samplePipeline);
+        list.bindPipeline(samplePipeline);
         list.bindResourceTable(persistentViews);
         if (frame == 1)
             list.bindSamplerTable(&sampler, sizeof(sampler));
@@ -1192,7 +1192,7 @@ TEST_F(VulkanPipelineTest, DispatchWritesAndSamplesImage)
     }
     list.reset();
     list.begin();
-    list.bindPipeline(&writePipeline);
+    list.bindPipeline(writePipeline);
     list.bindResourceTable(persistentViews);
     list.dispatch(1, 1, 1);
     list.end();
@@ -1312,7 +1312,7 @@ TEST_F(VulkanPipelineTest, DrawReadsDescriptorTable)
     bundle.begin({ CommandType_Bundle, Instance_Static });
     bundle.setViewport({ 0, 0, 1, 1, 0, 1 });
     bundle.setScissor({ 0, 0, 1, 1 });
-    bundle.bindPipeline(&drawPipeline);
+    bundle.bindPipeline(drawPipeline);
     bundle.bindResourceTable(&bundleInputView, sizeof(bundleInputView));
     bundle.drawInstanced(3, 1, 0, 0);
     bundle.end();
@@ -1322,13 +1322,13 @@ TEST_F(VulkanPipelineTest, DrawReadsDescriptorTable)
     list.bindRenderTargets(&targetView, 1);
     list.setViewport({ 0, 0, 1, 1, 0, 1 });
     list.setScissor({ 0, 0, 1, 1 });
-    list.bindPipeline(&drawPipeline);
+    list.bindPipeline(drawPipeline);
     list.bindResourceTable(&inputView, sizeof(inputView));
     list.drawInstanced(3, 1, 0, 0);
     CommandList* bundles[] = { &bundle };
     list.executeBundles(bundles, 1);
     list.transition(image, ResourceState_ShaderResource);
-    list.bindPipeline(&samplePipeline);
+    list.bindPipeline(samplePipeline);
     list.bindResourceTable(sampleViews, sizeof(sampleViews));
     list.bindSamplerTable(&sampler, sizeof(sampler));
     list.dispatch(1, 1, 1);
@@ -1697,7 +1697,7 @@ void VulkanPipelineTest::runRotatingBox(bool mesh)
     list.clearDepthStencil(ClearFlag_Depth, 1.0f, 0, {0, 0, 1, 1});
     list.setViewport({0, 0, 1, 1, 0, 1});
     list.setScissor({0, 0, 1, 1});
-    list.bindPipeline(&pipeline);
+    list.bindPipeline(pipeline);
     list.bindResourceTable(&uniformViews[0], sizeof(ResourceView));
     if (mesh)
         list.dispatchMesh(1, 1, 1);
@@ -1708,7 +1708,7 @@ void VulkanPipelineTest::runRotatingBox(bool mesh)
         list.drawIndexedInstanced(36, 1, 1, -1, 0);
     }
     list.transition(image, ResourceState_ShaderResource);
-    list.bindPipeline(&samplePipeline);
+    list.bindPipeline(samplePipeline);
     list.bindResourceTable(sampleViews, sizeof(sampleViews));
     list.bindSamplerTable(&sampler, sizeof(sampler));
     list.dispatch(1, 1, 1);
@@ -1743,7 +1743,7 @@ void VulkanPipelineTest::runRotatingBox(bool mesh)
         list.clearDepthStencil(ClearFlag_Depth, 1.0f, 0, {0, 0, 1, 1});
         list.setViewport({0, 0, 1, 1, 0, 1});
         list.setScissor({0, 0, 1, 1});
-        list.bindPipeline(mode == 0 ? &pipeline : &noDepthPipeline);
+        list.bindPipeline(mode == 0 ? pipeline : noDepthPipeline);
         list.bindResourceTable(&uniformViews[0], sizeof(ResourceView));
         if (mesh)
             list.dispatchMesh(1, 1, 1);
@@ -1754,7 +1754,7 @@ void VulkanPipelineTest::runRotatingBox(bool mesh)
             list.drawIndexedInstanced(mode == 0 ? 6 : 36, 1, 1, -1, 0);
         }
         list.transition(image, ResourceState_ShaderResource);
-        list.bindPipeline(&samplePipeline);
+        list.bindPipeline(samplePipeline);
         list.bindResourceTable(sampleViews, sizeof(sampleViews));
         list.bindSamplerTable(&sampler, sizeof(sampler));
         list.dispatch(1, 1, 1);
@@ -1805,7 +1805,7 @@ void VulkanPipelineTest::runRotatingBox(bool mesh)
         list.clearDepthStencil(ClearFlag_Depth, 1.0f, 0, {0, 0, width, height});
         list.setViewport({0, 0, width, height, 0, 1});
         list.setScissor({0, 0, width, height});
-        list.bindPipeline(&pipeline);
+        list.bindPipeline(pipeline);
         list.bindResourceTable(&uniformViews[slot], sizeof(ResourceView));
         if (mesh)
             list.dispatchMesh(1, 1, 1);
@@ -1839,7 +1839,7 @@ void VulkanPipelineTest::runRotatingBox(bool mesh)
     list.clearDepthStencil(ClearFlag_Depth, 1.0f, 0, {0, 0, 1, 1});
     list.setViewport({0, 0, 1, 1, 0, 1});
     list.setScissor({0, 0, 1, 1});
-    list.bindPipeline(&pipeline);
+    list.bindPipeline(pipeline);
     list.bindResourceTable(&uniformViews[0], sizeof(ResourceView));
     if (mesh)
         list.dispatchMesh(1, 1, 1);
@@ -1850,7 +1850,7 @@ void VulkanPipelineTest::runRotatingBox(bool mesh)
         list.drawIndexedInstanced(36, 1, 1, -1, 0);
     }
     list.transition(image, ResourceState_ShaderResource);
-    list.bindPipeline(&samplePipeline);
+    list.bindPipeline(samplePipeline);
     list.bindResourceTable(sampleViews, sizeof(sampleViews));
     list.bindSamplerTable(&sampler, sizeof(sampler));
     list.dispatch(1, 1, 1);
@@ -2089,7 +2089,7 @@ TEST_F(VulkanPipelineTest, RendersCheckerboardPrimitivesWithPhongLighting)
         list.clearDepthStencil(ClearFlag_Depth, 1.0f, 0, {0, 0, w, h});
         list.setViewport({0, 0, w, h, 0, 1});
         list.setScissor({0, 0, w, h});
-        list.bindPipeline(&pipeline);
+        list.bindPipeline(pipeline);
         list.bindVertexBuffer(0, vertexBuffer, 0);
         list.bindIndexBuffer(indexBuffer, IndexType_Unsigned16, 0);
         list.bindSamplerTable(const_cast<SamplerId*>(&sampler), sizeof(sampler));
@@ -2339,11 +2339,11 @@ TEST_F(VulkanPipelineTest, RotatingRayTracedBox)
             if (i) list.reset();
             list.begin();
             list.transition(image, ResourceState_UnorderedAccess);
-            list.bindPipeline(&rayPipeline);
+            list.bindPipeline(rayPipeline);
             list.bindResourceTable(rayViews, sizeof(rayViews));
             list.dispatchRays(width, height, 1);
             list.transition(image, ResourceState_ShaderResource);
-            list.bindPipeline(&readPipeline);
+            list.bindPipeline(readPipeline);
             list.bindResourceTable(readViews, sizeof(readViews));
             list.bindSamplerTable(&sampler, sizeof(sampler));
             list.dispatch(1, 1, 1);
@@ -2389,7 +2389,7 @@ TEST_F(VulkanPipelineTest, RotatingRayTracedBox)
             list.reset();
             list.begin();
             list.transition(image, ResourceState_UnorderedAccess);
-            list.bindPipeline(&rayPipeline);
+            list.bindPipeline(rayPipeline);
             list.bindResourceTable(rayViews, sizeof(rayViews));
             list.dispatchRays(width, height, 1);
             list.transition(image, ResourceState_ShaderResource);
@@ -2397,7 +2397,7 @@ TEST_F(VulkanPipelineTest, RotatingRayTracedBox)
             list.bindRenderTargets(&target, 1);
             list.setViewport({0, 0, float(width), float(height), 0, 1});
             list.setScissor({0, 0, float(width), float(height)});
-            list.bindPipeline(&presentPipeline);
+            list.bindPipeline(presentPipeline);
             list.bindResourceTable(&sampledView, sizeof(sampledView));
             list.bindSamplerTable(&sampler, sizeof(sampler));
             list.drawInstanced(3, 1, 0, 0);
@@ -2512,7 +2512,7 @@ TEST_F(VulkanPipelineTest, RejectsInvalidMeshDispatch)
             list.transition(image, ResourceState_RenderTarget);
             list.bindRenderTargets(&target, 1);
         }
-        list.bindPipeline(mode == 1 ? &graphicsPipeline : &meshPipeline);
+        list.bindPipeline(mode == 1 ? graphicsPipeline : meshPipeline);
         if (mode == 3)
             list.drawInstanced(3, 1, 0, 0);
         else if (mode == 2)
@@ -2554,7 +2554,7 @@ TEST_F(VulkanPipelineTest, CreateRayTracingPipeline)
     memory_arena arena(R_MB(16));
     CommandList list(arena);
     list.begin();
-    list.bindPipeline(&pipeline);
+    list.bindPipeline(pipeline);
     list.dispatchRays(1, 1, 1);
     list.end();
     CommandList* lists[] = { &list };
@@ -2596,8 +2596,8 @@ TEST_F(VulkanPipelineTest, RejectsInvalidRayDispatch)
     {
         if (mode) list.reset();
         list.begin();
-        if (mode == 1) list.bindPipeline(&computePipeline);
-        if (mode >= 2) list.bindPipeline(&rayPipeline);
+        if (mode == 1) list.bindPipeline(computePipeline);
+        if (mode >= 2) list.bindPipeline(rayPipeline);
         list.dispatchRays(mode == 2 ? ~0u : 1u, 1, 1);
         list.end();
         frameProcess->beginFrame({});
@@ -3110,7 +3110,7 @@ TEST_F(VulkanPipelineTest, DispatchReadsCommandListConstantBuffers)
     CommandList bundle(arena);
     const uint32_t bundleConstants[4] = { 777, 0, 0, 0 };
     bundle.begin({ CommandType_Bundle, Instance_Static });
-    bundle.bindPipeline(&pipeline);
+    bundle.bindPipeline(pipeline);
     const ResourceView bundleConstantView = bundle.allocateConstantBuffer(bundleConstants, sizeof(bundleConstants));
     ResourceView bundleViews[] = { bundleConstantView, bundleConstantView, bundleOutput->asView(outputView) };
     bundle.bindResourceTable(bundleViews, sizeof(bundleViews));
@@ -3118,7 +3118,7 @@ TEST_F(VulkanPipelineTest, DispatchReadsCommandListConstantBuffers)
     bundle.end();
 
     list.begin({ CommandType_Primary, Instance_Static });
-    list.bindPipeline(&pipeline);
+    list.bindPipeline(pipeline);
     void* data = nullptr;
     const ResourceView constantView = list.allocateConstantBuffer(16, &data);
     ASSERT_NE(constantView, 0u);
@@ -3152,7 +3152,7 @@ TEST_F(VulkanPipelineTest, DispatchReadsCommandListConstantBuffers)
     // Another list cannot use the view.
     CommandList other(arena);
     other.begin();
-    other.bindPipeline(&pipeline);
+    other.bindPipeline(pipeline);
     other.bindResourceTable(views, sizeof(views));
     other.dispatch(1, 1, 1);
     other.end();

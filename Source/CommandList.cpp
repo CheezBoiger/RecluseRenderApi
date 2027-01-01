@@ -254,14 +254,14 @@ void CommandList::bindSamplerTable(PersistentSamplerTable table)
     m_primaryChunk.sizeBytes += CommandHeader::dataSize<BindPersistentTableCommand>();
 }
 
-void CommandList::bindPipeline(Pipeline* pipeline)
+void CommandList::bindPipeline(const Pipeline& pipeline)
 {
     CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<BindPipelineCommand>(), 1u);
     header->opcode = CommandOpcode_BindPipeline;
     header->size = sizeof(BindPipelineCommand);
 
     BindPipelineCommand* command = CommandHeader::dataOffset<BindPipelineCommand>(header);
-    command->pipeline = pipeline->getId();
+    command->pipeline = pipeline.getId();
 
     m_primaryChunk.sizeBytes += CommandHeader::dataSize<BindPipelineCommand>();
 }
