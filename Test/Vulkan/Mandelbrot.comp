@@ -1,0 +1,39 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform View
+{
+	vec2 center;
+	float halfHeight;
+	int maxIterations;
+} view;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D outputImage;
+
+void main()
+{
+	ivec2 size = imageSize(outputImage);
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(pixel, size)))
+		return;
+
+	// The imaginary axis points up the screen.
+	vec2 offset = vec2(float(pixel.x) + 0.5 - 0.5 * float(size.x), 0.5 * float(size.y) - float(pixel.y) - 0.5);
+	// precise keeps rounding identical to the CPU reference (no fused multiply-add).
+	precise vec2 c = view.center + offset * (2.0 * view.halfHeight / float(size.y));
+
+	precise vec2 z = vec2(0.0);
+	int iteration = 0;
+	while (iteration < view.maxIterations && dot(z, z) <= 65536.0)
+	{
+		z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;
+		++iteration;
+	}
+
+	vec3 color = vec3(0.0);
+	if (dot(z, z) > 65536.0)
+	{
+		float smoothIteration = float(iteration) + 1.0 - log2(0.5 * log2(dot(z, z)));
+		color = 0.5 + 0.5 * cos(3.0 + 0.15 * smoothIteration + vec3(0.0, 0.6, 1.0));
+	}
+	imageStore(outputImage, pixel, vec4(color, 1.0));
+}

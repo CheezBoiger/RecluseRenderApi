@@ -162,9 +162,20 @@ Like the other visual tests, it requires a window system and Vulkan validation.
 The scene's embedded shader arrays are regenerated from the test shader directory:
 
 ```powershell
-glslc --target-env=vulkan1.2 -mfmt=c StaticBundleScene.vert -o StaticBundleSceneVert.inc
-glslc --target-env=vulkan1.2 -DSHADOW_PASS -mfmt=c StaticBundleScene.vert -o StaticBundleShadowVert.inc
-glslc --target-env=vulkan1.2 -mfmt=c StaticBundleScene.frag -o StaticBundleSceneFrag.inc
+glslc "--target-env=vulkan1.2" -mfmt=c StaticBundleScene.vert -o StaticBundleSceneVert.inc
+glslc "--target-env=vulkan1.2" -DSHADOW_PASS -mfmt=c StaticBundleScene.vert -o StaticBundleShadowVert.inc
+glslc "--target-env=vulkan1.2" -mfmt=c StaticBundleScene.frag -o StaticBundleSceneFrag.inc
+```
+
+`VulkanPipelineTest.ComputeMandelbrotZoomsInAndOut` draws the Mandelbrot set
+into a storage image with a compute shader. It compares readbacks of the full set
+and a 5000x magnification against a CPU reference, checks that zooming back out
+restores the first image, then animates four seconds of zooming in and four of
+zooming out. 5000x is close to the limit of single-precision coordinates.
+Regenerate its shader array from the test shader directory:
+
+```powershell
+glslc "--target-env=vulkan1.2" -mfmt=c Mandelbrot.comp -o MandelbrotComp.inc
 ```
 
 For independently owned immutable tables, create a `PersistentResourceTable`

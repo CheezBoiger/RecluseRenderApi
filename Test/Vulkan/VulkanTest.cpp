@@ -77,6 +77,59 @@ const uint32_t staticBundleShadowVertexShader[] =
 const uint32_t staticBundleSceneFragmentShader[] =
 #include "StaticBundleSceneFrag.inc"
 ;
+const uint32_t mandelbrotShader[] =
+#include "MandelbrotComp.inc"
+;
+
+// Matches the View constant block in Mandelbrot.comp.
+struct MandelbrotView
+{
+    float center[2];
+    float halfHeight;
+    int32_t maxIterations;
+};
+
+// depth 0 shows the whole set; depth 1 is magnified 5000x, which is about the limit of float precision.
+MandelbrotView mandelbrotViewAt(float depth)
+{
+    const float start[2] = { -0.6f, 0.0f };
+    const float target[2] = { -0.743643887f, 0.131825904f };
+    const float scale = std::pow(5000.0f, -depth);
+    MandelbrotView view = {};
+    // Scaling the center offset with the view keeps the target at a fixed screen position.
+    view.center[0] = target[0] + (start[0] - target[0]) * scale;
+    view.center[1] = target[1] + (start[1] - target[1]) * scale;
+    view.halfHeight = 1.25f * scale;
+    view.maxIterations = 200 + static_cast<int32_t>(800.0f * depth);
+    return view;
+}
+
+// CPU reference for Mandelbrot.comp.
+std::array<uint8_t, 3> mandelbrotReference(const MandelbrotView& view, U32 x, U32 y, U32 width, U32 height)
+{
+    const float spacing = 2.0f * view.halfHeight / float(height);
+    const float cx = view.center[0] + (float(x) + 0.5f - 0.5f * float(width)) * spacing;
+    const float cy = view.center[1] + (0.5f * float(height) - float(y) - 0.5f) * spacing;
+    float zx = 0.0f, zy = 0.0f;
+    int32_t iteration = 0;
+    while (iteration < view.maxIterations && zx * zx + zy * zy <= 65536.0f)
+    {
+        const float next = zx * zx - zy * zy + cx;
+        zy = 2.0f * zx * zy + cy;
+        zx = next;
+        ++iteration;
+    }
+    std::array<uint8_t, 3> color = {};
+    const float lengthSquared = zx * zx + zy * zy;
+    if (lengthSquared > 65536.0f)
+    {
+        const float smoothIteration = float(iteration) + 1.0f - std::log2(0.5f * std::log2(lengthSquared));
+        const float phase[3] = { 0.0f, 0.6f, 1.0f };
+        for (U32 channel = 0; channel < 3; ++channel)
+            color[channel] = static_cast<uint8_t>(std::lround(255.0f * (0.5f + 0.5f * std::cos(3.0f + 0.15f * smoothIteration + phase[channel]))));
+    }
+    return color;
+}
 
 Resource::Description copyBufferDescription(U32 width, ResourceMemoryUsage memoryUsage)
 {
@@ -2610,6 +2663,197 @@ TEST_F(VulkanPipelineTest, StaticBundlesAnimateShadowedPrimitives)
     EXPECT_EQ(device->freePipeline(shadowPipeline), RecluseResult_Ok);
     EXPECT_EQ(device->freeDescriptorLayout(sceneLayout), RecluseResult_Ok);
     EXPECT_EQ(device->freeDescriptorLayout(shadowLayout), RecluseResult_Ok);
+}
+
+TEST_F(VulkanPipelineTest, ComputeMandelbrotZoomsInAndOut)
+{
+    if (!initializeDevice(false, false, true))
+        GTEST_SKIP() << "Vulkan validation is unavailable.";
+    auto windowDeleter = [](Window* window) { if (window) Window::destroy(window); };
+    std::unique_ptr<Window, decltype(windowDeleter)> window(
+        Window::create("Compute Mandelbrot zoom", 0, 0, 640, 480), windowDeleter);
+    if (!window) GTEST_SKIP() << "Window system is unavailable.";
+    window->setToCenter();
+    window->show();
+    Swapchain::Description swapchainDescription = {};
+    swapchainDescription.renderWidth = window->getWidth();
+    swapchainDescription.renderHeight = window->getHeight();
+    swapchainDescription.format = ResourceFormat_R8G8B8A8_Unorm;
+    swapchainDescription.numFrames = 2;
+    swapchainDescription.presentMode = Swapchain::PresentMode_VSync;
+    swapchainDescription.windowHandle = window->getNativeHandle();
+    auto swapchainDeleter = [this](Swapchain* swapchain) { if (swapchain) device->freeSwapchain(swapchain); };
+    std::unique_ptr<Swapchain, decltype(swapchainDeleter)> swapchain(device->createSwapchain(swapchainDescription), swapchainDeleter);
+    ASSERT_NE(swapchain, nullptr);
+    ASSERT_TRUE(swapchain->isValid());
+    const auto actual = swapchain->getDescription();
+    const uint32_t width = actual.renderWidth, height = actual.renderHeight;
+
+    DescriptorTableLayout computeEntries[] = {
+        { DescriptorType_ConstantBuffer, ResourceViewDimension_Buffer, 0, 0, 1 },
+        { DescriptorType_UnorderedAccess, ResourceViewDimension_2D, 0, 0, 1 }
+    };
+    DescriptorLayoutHandle computeLayout = device->createDescriptorLayout(computeEntries, 2);
+    ASSERT_TRUE(computeLayout.isValid());
+    PipelineDescription compute(PipelineType_Compute);
+    compute.layoutHandle = computeLayout;
+    compute.info.compute.cs = makeShaderDescription(mandelbrotShader, sizeof(mandelbrotShader));
+    Pipeline computePipeline = device->createPipeline(compute);
+    ASSERT_TRUE(computePipeline.isValid());
+
+    DescriptorTableLayout presentEntries[] = {
+        { DescriptorType_ShaderResource, ResourceViewDimension_2D, 0, 0, 1 },
+        { DescriptorType_Sampler, ResourceViewDimension_Unknown, 0, 0, 1 }
+    };
+    DescriptorLayoutHandle presentLayout = device->createDescriptorLayout(presentEntries, 2);
+    ASSERT_TRUE(presentLayout.isValid());
+    PipelineDescription present(PipelineType_Graphics);
+    present.layoutHandle = presentLayout;
+    present.info.graphics.vs = makeShaderDescription(descriptorDrawVertexShader, sizeof(descriptorDrawVertexShader));
+    present.info.graphics.ps = makeShaderDescription(rayBoxPresentShader, sizeof(rayBoxPresentShader));
+    present.info.graphics.numColorAttachments = 1;
+    present.info.graphics.colorAttachmentFormats[0] = actual.format;
+    present.info.graphics.topology = Topology_TriangleList;
+    Pipeline presentPipeline = device->createPipeline(present);
+    ASSERT_TRUE(presentPipeline.isValid());
+
+    Resource::Description imageDescription = {};
+    imageDescription.type = ResourceType_Texture2D;
+    imageDescription.width = width;
+    imageDescription.height = height;
+    imageDescription.depthOrArraySize = 1;
+    imageDescription.format = ResourceFormat_R8G8B8A8_Unorm;
+    imageDescription.usage = static_cast<ResourceUsage>(ResourceUsage_UnorderedAccess | ResourceUsage_ShaderResource);
+    Resource* image = device->createResource(imageDescription);
+    ASSERT_NE(image, nullptr);
+    const U32 imageBytes = width * height * 4;
+    Resource* readback = device->createResource(copyBufferDescription(imageBytes, ResourceMemoryUsage_Readback));
+    ASSERT_NE(readback, nullptr);
+    ResourceViewDescription view = {};
+    view.type = ResourceViewType_UnorderedAccess;
+    view.dimension = ResourceViewDimension_2D;
+    view.format = imageDescription.format;
+    view.texture.mipLevelCount = 1;
+    view.texture.arrayLayerCount = 1;
+    ResourceView storageView = image->asView(view);
+    view.type = ResourceViewType_ShaderResource;
+    ResourceView sampledView = image->asView(view);
+    ASSERT_NE(storageView, 0u);
+    ASSERT_NE(sampledView, 0u);
+    SamplerId sampler = device->createSampler({});
+    ASSERT_NE(sampler, 0u);
+
+    FrameProcess::Description frameDescription = {};
+    frameDescription.maxFramesInFlight = 2;
+    frameDescription.numCommandListJobThreads = 1;
+    frameProcess = device->createFrameProcess(frameDescription);
+    ASSERT_NE(frameProcess, nullptr);
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    CommandList* lists[] = { &list };
+
+    auto recordMandelbrot = [&](const MandelbrotView& constants)
+    {
+        ResourceView table[] = { list.allocateConstantBuffer(&constants, sizeof(constants)), storageView };
+        list.transition(image, ResourceState_UnorderedAccess);
+        list.bindPipeline(computePipeline);
+        list.bindResourceTable(table, sizeof(table));
+        list.dispatch((width + 7) / 8, (height + 7) / 8, 1);
+    };
+
+    auto renderAndReadBack = [&](float depth)
+    {
+        list.reset();
+        list.begin();
+        recordMandelbrot(mandelbrotViewAt(depth));
+        list.transition(image, ResourceState_CopySource);
+        list.transition(readback, ResourceState_CopyDestination);
+        list.copyResource(readback, image);
+        list.end();
+        frameProcess->beginFrame({});
+        EXPECT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
+        EXPECT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        EXPECT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+        return readBack(readback, imageBytes);
+    };
+
+    auto matchingFraction = [&](const std::vector<uint8_t>& pixels, float depth)
+    {
+        const MandelbrotView constants = mandelbrotViewAt(depth);
+        U32 samples = 0, matches = 0;
+        for (U32 y = 0; y < height; y += 4)
+            for (U32 x = 0; x < width; x += 4)
+            {
+                const auto expected = mandelbrotReference(constants, x, y, width, height);
+                const uint8_t* pixel = &pixels[(y * width + x) * 4];
+                bool match = true;
+                for (U32 channel = 0; channel < 3; ++channel)
+                    match = match && std::abs(int(pixel[channel]) - int(expected[channel])) <= 8;
+                matches += match;
+                ++samples;
+            }
+        return float(matches) / float(samples);
+    };
+
+    const auto initial = renderAndReadBack(0.0f);
+    const auto zoomed = renderAndReadBack(1.0f);
+    const auto restored = renderAndReadBack(0.0f);
+    ASSERT_EQ(initial.size(), imageBytes);
+    ASSERT_EQ(zoomed.size(), imageBytes);
+    // Float rounding may differ between CPU and GPU for chaotic pixels along the boundary.
+    EXPECT_GT(matchingFraction(initial, 0.0f), 0.98f);
+    EXPECT_GT(matchingFraction(zoomed, 1.0f), 0.98f);
+    EXPECT_NE(initial, zoomed) << "Zooming in should change the picture.";
+    EXPECT_EQ(initial, restored) << "Zooming back out should restore the picture.";
+
+    // Zoom in for four seconds, then back out for four seconds.
+    constexpr float duration = 8.0f;
+    const auto start = std::chrono::steady_clock::now();
+    uint frames = 0;
+    float elapsed = 0.0f;
+    while (elapsed < duration && !window->shouldClose())
+    {
+        pollEvents();
+        elapsed = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+        if (window->isMinimized()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
+        const float phase = std::max(0.0f, 1.0f - std::abs(2.0f * elapsed / duration - 1.0f));
+        const float depth = phase * phase * (3.0f - 2.0f * phase);
+        FrameProcess::FrameDescription frame = {};
+        frame.swapchain = swapchain.get();
+        frameProcess->beginFrame(frame);
+        Resource* backbuffer = swapchain->currentBackbuffer();
+        view.type = ResourceViewType_RenderTarget;
+        view.format = actual.format;
+        ResourceView target = backbuffer->asView(view);
+        ASSERT_NE(target, 0u);
+        list.reset();
+        list.begin();
+        recordMandelbrot(mandelbrotViewAt(depth));
+        list.transition(image, ResourceState_ShaderResource);
+        list.transition(backbuffer, ResourceState_RenderTarget);
+        list.bindRenderTargets(&target, 1);
+        list.setViewport({0, 0, float(width), float(height), 0, 1});
+        list.setScissor({0, 0, float(width), float(height)});
+        list.bindPipeline(presentPipeline);
+        list.bindResourceTable(&sampledView, sizeof(sampledView));
+        list.bindSamplerTable(&sampler, sizeof(sampler));
+        list.drawInstanced(3, 1, 0, 0);
+        list.transition(backbuffer, ResourceState_Present);
+        list.end();
+        ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+        ++frames;
+    }
+    EXPECT_GT(frames, 1u);
+
+    EXPECT_EQ(device->freeResource(image), RecluseResult_Ok);
+    EXPECT_EQ(device->freeResource(readback), RecluseResult_Ok);
+    EXPECT_EQ(device->freeSampler(sampler), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(computePipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(presentPipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(computeLayout), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(presentLayout), RecluseResult_Ok);
 }
 
 TEST_F(VulkanPipelineTest, RotatingIndexedBox)
