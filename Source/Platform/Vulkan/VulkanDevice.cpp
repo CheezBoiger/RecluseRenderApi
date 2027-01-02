@@ -223,7 +223,10 @@ void VulkanDevice::release()
         VkResult result = vkDeviceWaitIdle(m_device);
         if (result != VK_SUCCESS)
             R_ERROR("Vulkan", "Failed to wait before releasing device resources (VkResult %d).", result);
-        releasePersistentDescriptorSets(0);
+        m_persistentSets.clear();
+        for (auto& pool : m_persistentPools)
+            pool.release(m_device);
+        m_persistentPools.clear();
         for (auto& swapchain : m_swapchainMap)
             swapchain.second.release();
         m_swapchainMap.clear();
@@ -744,7 +747,8 @@ ResultCode VulkanDevice::freePersistentResourceTable(PersistentResourceTable tab
         R_ERROR("Vulkan", "Failed to wait before releasing persistent table (VkResult %d).", result);
         return RecluseResult_Failed;
     }
-    releasePersistentDescriptorSets(table.value);
+    if (releasePersistentDescriptorSets(table.value) != VK_SUCCESS)
+        return RecluseResult_Failed;
     m_persistentResources.erase(it);
     return RecluseResult_Ok;
 }
@@ -760,37 +764,101 @@ ResultCode VulkanDevice::freePersistentSamplerTable(PersistentSamplerTable table
         R_ERROR("Vulkan", "Failed to wait before releasing persistent table (VkResult %d).", result);
         return RecluseResult_Failed;
     }
-    releasePersistentDescriptorSets(table.value);
+    if (releasePersistentDescriptorSets(table.value) != VK_SUCCESS)
+        return RecluseResult_Failed;
     m_persistentSamplers.erase(it);
     return RecluseResult_Ok;
 }
 
-void VulkanDevice::releasePersistentDescriptorSets(U64 tableId)
+VkResult VulkanDevice::releasePersistentDescriptorSets(U64 tableId)
 {
     for (auto it = m_persistentSets.begin(); it != m_persistentSets.end();)
     {
         if (!tableId || it->first[0] == tableId || it->first[1] == tableId)
         {
-            it->second.pool.release(m_device);
+            VkResult result = freePersistentDescriptorSetsLocked(it->second.poolIndex, it->second.sets);
+            if (result != VK_SUCCESS) return result;
             it = m_persistentSets.erase(it);
         }
         else
             ++it;
     }
+    return VK_SUCCESS;
 }
 
-const std::vector<VkDescriptorSet>* VulkanDevice::findPersistentDescriptorSets(const PersistentDescriptorKey& key) const
+bool VulkanDevice::findPersistentDescriptorSets(const PersistentDescriptorKey& key, std::vector<VkDescriptorSet>& setsOut) const
 {
+    std::lock_guard<std::mutex> lock(m_persistentMutex);
     auto it = m_persistentSets.find(key);
-    return it == m_persistentSets.end() ? nullptr : &it->second.sets;
+    if (it == m_persistentSets.end())
+        return false;
+    setsOut = it->second.sets;
+    return true;
 }
 
-void VulkanDevice::storePersistentDescriptorSets(PersistentDescriptorKey key, DescriptorPool&& pool, std::vector<VkDescriptorSet>&& sets) const
+VkResult VulkanDevice::allocatePersistentDescriptorSets(const DescriptorPool::Description& description, uint count,
+    const VkDescriptorSetLayout* layouts, std::vector<VkDescriptorSet>& sets, size_t& poolIndex) const
 {
+    std::lock_guard<std::mutex> lock(m_persistentMutex);
+    sets.resize(count);
+    for (size_t i = 0; i < m_persistentPools.size(); ++i)
+    {
+        VkResult result = m_persistentPools[i].allocate(m_device, count, layouts, sets.data());
+        if (result == VK_SUCCESS) { poolIndex = i; return result; }
+        if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL) return result;
+    }
+    DescriptorPool::Description capacity = description;
+    const auto batch = [](uint demand) { return demand <= ~0u / 64u ? demand * 64u : demand; };
+    capacity.maxSets = batch(std::max(count, 1u));
+    capacity.numUniformBuffers = batch(description.numUniformBuffers);
+    capacity.numStorageBuffers = batch(description.numStorageBuffers);
+    capacity.numSampledImages = batch(description.numSampledImages);
+    capacity.numStorageImages = batch(description.numStorageImages);
+    capacity.numSamplers = batch(description.numSamplers);
+    capacity.numAccelerationStructures = batch(description.numAccelerationStructures);
+    DescriptorPool pool;
+    VkResult result = pool.initialize(m_device, capacity, DescriptorPoolType_Dynamic);
+    if (result == VK_SUCCESS) result = pool.allocate(m_device, count, layouts, sets.data());
+    if (result != VK_SUCCESS) { pool.release(m_device); return result; }
+    poolIndex = m_persistentPools.size();
+    m_persistentPools.emplace_back(std::move(pool));
+    return VK_SUCCESS;
+}
+
+VkResult VulkanDevice::freePersistentDescriptorSets(size_t poolIndex, std::vector<VkDescriptorSet>& sets) const
+{
+    std::lock_guard<std::mutex> lock(m_persistentMutex);
+    return freePersistentDescriptorSetsLocked(poolIndex, sets);
+}
+
+VkResult VulkanDevice::freePersistentDescriptorSetsLocked(size_t poolIndex, std::vector<VkDescriptorSet>& sets) const
+{
+    VkResult result = m_persistentPools[poolIndex].free(m_device, static_cast<uint>(sets.size()), sets.data());
+    if (result != VK_SUCCESS)
+        R_ERROR("Vulkan", "Failed to free persistent descriptor sets (VkResult %d).", result);
+    return result;
+}
+
+void VulkanDevice::storePersistentDescriptorSets(PersistentDescriptorKey key, size_t poolIndex, std::vector<VkDescriptorSet>& sets) const
+{
+    std::lock_guard<std::mutex> lock(m_persistentMutex);
+    auto existing = m_persistentSets.find(key);
+    if (existing != m_persistentSets.end())
+    {
+        freePersistentDescriptorSetsLocked(poolIndex, sets);
+        sets = existing->second.sets;
+        return;
+    }
     PersistentDescriptorAllocation allocation;
-    allocation.pool = std::move(pool);
-    allocation.sets = std::move(sets);
+    allocation.poolIndex = poolIndex;
+    allocation.sets = sets;
     m_persistentSets.emplace(std::move(key), std::move(allocation));
+}
+
+size_t VulkanDevice::persistentDescriptorPoolCount() const
+{
+    std::lock_guard<std::mutex> lock(m_persistentMutex);
+    return m_persistentPools.size();
 }
 
 bool VulkanDevice::getPersistentResourceTable(PersistentResourceTable table, const PipelineLayout& layout, std::vector<ResourceView>& views) const

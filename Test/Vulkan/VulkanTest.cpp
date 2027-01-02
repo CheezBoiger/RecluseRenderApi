@@ -1077,8 +1077,22 @@ TEST_F(VulkanPipelineTest, RetiresMultipleQueueSubmissions)
     frameProcess->beginFrame({});
     ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
     ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
-    for (PersistentResourceTable table : persistentTables)
-        EXPECT_EQ(device->freePersistentResourceTable(table), RecluseResult_Ok);
+    ASSERT_EQ(device->freePersistentResourceTable(persistentTables[0]), RecluseResult_Ok);
+    {
+        CommandList survivor(arena);
+        survivor.begin();
+        survivor.bindPipeline(pipeline);
+        survivor.bindResourceTable(persistentTables[1]);
+        survivor.dispatch(1, 1, 1);
+        survivor.end();
+        CommandList* lists[] = { &survivor };
+        frameProcess->beginFrame({});
+        ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Compute, lists, 1), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+    }
+    for (uint i = 1; i < 8; ++i)
+        EXPECT_EQ(device->freePersistentResourceTable(persistentTables[i]), RecluseResult_Ok);
     for (Resource* output : outputs)
     {
         void* mapped = output->map({0, 16});
@@ -1279,6 +1293,47 @@ TEST_F(VulkanPipelineTest, CreatesViewsForEverySwapchainImage)
 }
 
 
+TEST_F(VulkanPipelineTest, GrowsAndReusesPersistentDescriptorPools)
+{
+    if (!initializeDevice(false, false, true))
+        GTEST_SKIP() << "Vulkan device or validation layer is unavailable.";
+    DescriptorTableLayout entry = { DescriptorType_ConstantBuffer, ResourceViewDimension_Buffer, 0, 0, 1 };
+    DescriptorLayoutHandle layout = device->createDescriptorLayout(&entry, 1);
+    ASSERT_TRUE(layout.isValid());
+    PipelineDescription description(PipelineType_Compute);
+    description.layoutHandle = layout;
+    description.info.compute.cs = makeShaderDescription(VulkanTestShaders::compute, sizeof(VulkanTestShaders::compute));
+    Pipeline pipeline = device->createPipeline(description);
+    ASSERT_TRUE(pipeline.isValid());
+    auto* nativeDevice = static_cast<Vulkan::VulkanDevice*>(device);
+    const auto nativePipeline = nativeDevice->getPipelineSystem().getPipeline(pipeline.getId());
+    Vulkan::DescriptorPool::Description demand = {};
+    demand.maxSets = 1;
+    demand.numUniformBuffers = demand.numStorageBuffers = demand.numSampledImages =
+        demand.numStorageImages = demand.numSamplers = 1;
+    std::vector<Vulkan::VulkanDevice::PersistentDescriptorAllocation> allocations(130);
+    {
+        for (auto& allocation : allocations)
+            ASSERT_EQ(nativeDevice->allocatePersistentDescriptorSets(demand, 1, nativePipeline.layout->natives(),
+                allocation.sets, allocation.poolIndex), VK_SUCCESS);
+        const size_t poolCount = nativeDevice->persistentDescriptorPoolCount();
+        EXPECT_GT(poolCount, 1u);
+        EXPECT_LT(poolCount, allocations.size());
+        const auto survivingSets = allocations.back().sets;
+        for (size_t i = 0; i < 64; ++i)
+            ASSERT_EQ(nativeDevice->freePersistentDescriptorSets(allocations[i].poolIndex, allocations[i].sets), VK_SUCCESS);
+        for (size_t i = 0; i < 64; ++i)
+            ASSERT_EQ(nativeDevice->allocatePersistentDescriptorSets(demand, 1, nativePipeline.layout->natives(),
+                allocations[i].sets, allocations[i].poolIndex), VK_SUCCESS);
+        EXPECT_EQ(nativeDevice->persistentDescriptorPoolCount(), poolCount);
+        EXPECT_EQ(allocations.back().sets, survivingSets);
+        for (auto& allocation : allocations)
+            ASSERT_EQ(nativeDevice->freePersistentDescriptorSets(allocation.poolIndex, allocation.sets), VK_SUCCESS);
+    }
+    EXPECT_EQ(device->freePipeline(pipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(layout), RecluseResult_Ok);
+}
+
 TEST_F(VulkanPipelineTest, DispatchWritesAndSamplesImage)
 {
     if (!initializeDevice(false, false, true))
@@ -1389,13 +1444,12 @@ TEST_F(VulkanPipelineTest, DispatchWritesAndSamplesImage)
         frameProcess->beginFrame({});
         ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Compute, lists, 1), RecluseResult_Ok);
         ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
-        std::lock_guard<std::mutex> lock(nativeDevice->persistentDescriptorMutex());
-        const auto* sets = nativeDevice->findPersistentDescriptorSets(cacheKey);
-        ASSERT_NE(sets, nullptr);
+        std::vector<VkDescriptorSet> sets;
+        ASSERT_TRUE(nativeDevice->findPersistentDescriptorSets(cacheKey, sets));
         if (cachedSets.empty())
-            cachedSets = *sets;
+            cachedSets = sets;
         else
-            EXPECT_EQ(*sets, cachedSets);
+            EXPECT_EQ(sets, cachedSets);
     }
     list.reset();
     list.begin();
@@ -1408,8 +1462,8 @@ TEST_F(VulkanPipelineTest, DispatchWritesAndSamplesImage)
     EXPECT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
     EXPECT_EQ(device->freePersistentResourceTable(persistentViews), RecluseResult_Ok);
     {
-        std::lock_guard<std::mutex> lock(nativeDevice->persistentDescriptorMutex());
-        EXPECT_EQ(nativeDevice->findPersistentDescriptorSets(cacheKey), nullptr);
+        std::vector<VkDescriptorSet> sets;
+        EXPECT_FALSE(nativeDevice->findPersistentDescriptorSets(cacheKey, sets));
     }
     EXPECT_EQ(device->freePersistentSamplerTable(persistentSampler), RecluseResult_Ok);
     EXPECT_EQ(device->freePersistentResourceTable(persistentViews), RecluseResult_NotFound);

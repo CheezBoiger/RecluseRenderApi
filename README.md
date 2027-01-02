@@ -327,7 +327,12 @@ pass the handle to the matching command-list bind overload. Creation copies the
 entries and the layout metadata; the original layout handle can then be freed.
 The pipeline must use the same complete layout, including entry order. The
 Vulkan backend caches immutable descriptor sets when all nonempty tables are
-persistent; mixed transient/persistent bindings use frame-local sets.
+persistent; mixed transient/persistent bindings use frame-local sets. Persistent
+sets share device-owned, individually freeable descriptor pools, grown in batches
+when existing pools run out of capacity or become fragmented. Freeing a table frees
+only its cached sets after GPU completion; unrelated cached sets remain valid.
+Persistent pools are not reset with frame-local transient pools and are destroyed
+at device release.
 
 Keep a persistent table alive until all command lists referring to it have been
 encoded and their frames submitted. Freeing a table waits for GPU completion;

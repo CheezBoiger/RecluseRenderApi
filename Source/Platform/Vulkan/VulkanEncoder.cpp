@@ -832,36 +832,36 @@ bool VulkanCommandListEncoder::bindDescriptors(StateTracker& tracker)
     if (poolDescription.numAccelerationStructures)
         poolDescription.numAccelerationStructures = std::max(minimumPoolSize, poolDescription.numAccelerationStructures);
     VulkanDevice::PersistentDescriptorKey cacheKey;
-    std::unique_lock<std::mutex> cacheLock(tracker.device.persistentDescriptorMutex(), std::defer_lock);
+    std::vector<VkDescriptorSet> sets;
     if (persistent)
     {
-        cacheLock.lock();
         cacheKey = {m_persistentResourceTable, m_persistentSamplerTable};
         for (uint i = 0; i < layout.numSets(); ++i)
             cacheKey.push_back(layout.setId(i));
-        const auto* cached = tracker.device.findPersistentDescriptorSets(cacheKey);
-        if (cached)
+        if (tracker.device.findPersistentDescriptorSets(cacheKey, sets))
         {
             vkCmdBindDescriptorSets(tracker.commandbuffer, m_currentPipeline.bindPoint, layout.getHandle(),
-                0, static_cast<uint32_t>(cached->size()), cached->data(), 0, nullptr);
+                0, static_cast<uint32_t>(sets.size()), sets.data(), 0, nullptr);
             m_descriptorsDirty = false;
             return true;
         }
     }
 
-    struct PoolCleanup
+    sets.assign(layout.numSets(), VK_NULL_HANDLE);
+    size_t persistentPoolIndex = 0;
+    struct SetCleanup
     {
-        VkDevice device;
-        DescriptorPool pool;
-        ~PoolCleanup() { pool.release(device); }
-    } persistentPool{m_device, {}};
-    std::vector<VkDescriptorSet> sets(layout.numSets());
+        const VulkanDevice& device;
+        std::vector<VkDescriptorSet>& sets;
+        size_t& poolIndex;
+        bool active = false;
+        ~SetCleanup() { if (active) device.freePersistentDescriptorSets(poolIndex, sets); }
+    } cleanup{tracker.device, sets, persistentPoolIndex};
     VkResult result = VK_ERROR_OUT_OF_POOL_MEMORY;
     if (persistent)
     {
-        result = persistentPool.pool.initialize(m_device, poolDescription, DescriptorPoolType_Static);
-        if (result == VK_SUCCESS)
-            result = persistentPool.pool.allocate(m_device, layout.numSets(), layout.natives(), sets.data());
+        result = tracker.device.allocatePersistentDescriptorSets(poolDescription, layout.numSets(), layout.natives(), sets, persistentPoolIndex);
+        cleanup.active = result == VK_SUCCESS;
     }
     else
     {
@@ -993,10 +993,14 @@ bool VulkanCommandListEncoder::bindDescriptors(StateTracker& tracker)
         }
     }
     vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    if (persistent)
+    {
+        // Publish only after the sets are fully written; this may swap in sets another thread cached first.
+        tracker.device.storePersistentDescriptorSets(std::move(cacheKey), persistentPoolIndex, sets);
+        cleanup.active = false;
+    }
     vkCmdBindDescriptorSets(tracker.commandbuffer, m_currentPipeline.bindPoint, layout.getHandle(),
         0, layout.numSets(), sets.data(), 0, nullptr);
-    if (persistent)
-        tracker.device.storePersistentDescriptorSets(std::move(cacheKey), std::move(persistentPool.pool), std::move(sets));
     m_descriptorsDirty = false;
     return true;
 }

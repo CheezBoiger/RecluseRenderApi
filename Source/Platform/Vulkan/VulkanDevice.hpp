@@ -135,13 +135,20 @@ public:
     bool getPersistentResourceTable(PersistentResourceTable table, const PipelineLayout& layout, std::vector<ResourceView>& views) const;
     bool getPersistentSamplerTable(PersistentSamplerTable table, const PipelineLayout& layout, std::vector<SamplerId>& samplers) const;
     struct PersistentDescriptorAllocation {
-        DescriptorPool pool;
+        size_t poolIndex = 0;
         std::vector<VkDescriptorSet> sets;
     };
     using PersistentDescriptorKey = std::vector<U64>;
-    std::mutex& persistentDescriptorMutex() const { return m_persistentMutex; }
-    const std::vector<VkDescriptorSet>* findPersistentDescriptorSets(const PersistentDescriptorKey& key) const;
-    void storePersistentDescriptorSets(PersistentDescriptorKey key, DescriptorPool&& pool, std::vector<VkDescriptorSet>&& sets) const;
+    // The persistent descriptor cache and its pools are synchronized internally; callers never hold the lock.
+    // Copies the cached sets into setsOut. Returns false when the key is not cached.
+    bool findPersistentDescriptorSets(const PersistentDescriptorKey& key, std::vector<VkDescriptorSet>& setsOut) const;
+    VkResult allocatePersistentDescriptorSets(const DescriptorPool::Description& description, uint count,
+        const VkDescriptorSetLayout* layouts, std::vector<VkDescriptorSet>& sets, size_t& poolIndex) const;
+    VkResult freePersistentDescriptorSets(size_t poolIndex, std::vector<VkDescriptorSet>& sets) const;
+    // Caches fully written sets. If another thread cached the key first, the given sets are freed and
+    // replaced with the cached ones, so the caller can always bind what it holds afterwards.
+    void storePersistentDescriptorSets(PersistentDescriptorKey key, size_t poolIndex, std::vector<VkDescriptorSet>& sets) const;
+    size_t persistentDescriptorPoolCount() const;
 
 private:
     friend class VulkanSwapchain;
@@ -190,9 +197,13 @@ private:
     };
     std::unordered_map<U64, PersistentTableData<ResourceView>> m_persistentResources;
     std::unordered_map<U64, PersistentTableData<SamplerId>> m_persistentSamplers;
+    // Guards the persistent tables' descriptor cache and pools. Leaf lock: never take other locks while holding it.
     mutable std::mutex m_persistentMutex;
     mutable std::map<PersistentDescriptorKey, PersistentDescriptorAllocation> m_persistentSets;
-    void releasePersistentDescriptorSets(U64 tableId);
+    mutable std::vector<DescriptorPool> m_persistentPools;
+    // The functions below require m_persistentMutex to be held.
+    VkResult releasePersistentDescriptorSets(U64 tableId);
+    VkResult freePersistentDescriptorSetsLocked(size_t poolIndex, std::vector<VkDescriptorSet>& sets) const;
 
     PipelineSystem                                  m_pipelineSystem;
     DescriptorSetLayoutSystem                       m_descriptorSetLayoutSystem;
