@@ -168,6 +168,11 @@ private:
     void encodeBuildAccelerationStructure(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeDraw(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeDrawIndexed(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeDrawIndirect(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeDrawIndexedIndirect(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeDispatchMeshIndirect(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeIndirectDraw(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker, bool indexed);
+    bool validateIndirectBuffer(StateTracker& tracker, Resource* resource, U64 offset, U32 count, U32 stride, U32 argumentSize);
     void encodeBindVertexBuffer(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeBindIndexBuffer(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeSetViewport(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);

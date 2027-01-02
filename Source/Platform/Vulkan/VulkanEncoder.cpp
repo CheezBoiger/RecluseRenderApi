@@ -41,6 +41,9 @@ VkResult VulkanCommandListEncoder::encode(const CommandStreamChunk& chunk, State
         table[CommandOpcode_BuildAccelerationStructure] = &VulkanCommandListEncoder::encodeBuildAccelerationStructure;
         table[CommandOpcode_DrawInstanced] = &VulkanCommandListEncoder::encodeDraw;
         table[CommandOpcode_DrawIndexedInstanced] = &VulkanCommandListEncoder::encodeDrawIndexed;
+        table[CommandOpcode_DrawInstancedIndirect] = &VulkanCommandListEncoder::encodeDrawIndirect;
+        table[CommandOpcode_DrawIndexedInstancedIndirect] = &VulkanCommandListEncoder::encodeDrawIndexedIndirect;
+        table[CommandOpcode_DispatchMeshIndirect] = &VulkanCommandListEncoder::encodeDispatchMeshIndirect;
         table[CommandOpcode_BindVertexBuffer] = &VulkanCommandListEncoder::encodeBindVertexBuffer;
         table[CommandOpcode_BindIndexBuffer] = &VulkanCommandListEncoder::encodeBindIndexBuffer;
         table[CommandOpcode_SetViewport] = &VulkanCommandListEncoder::encodeSetViewport;
@@ -1159,6 +1162,102 @@ void VulkanCommandListEncoder::encodeDraw(const CommandStreamChunk& chunk, UPtr 
     const auto* command = reinterpret_cast<const DrawInstancedCommand*>(address + sizeof(CommandHeader));
     vkCmdDraw(tracker.commandbuffer, command->vertexCount, command->instanceCount, command->baseVertex, command->baseInstance);
 }
+
+bool VulkanCommandListEncoder::validateIndirectBuffer(StateTracker& tracker, Resource* resource, U64 offset,
+    U32 count, U32 stride, U32 argumentSize)
+{
+    if (!tracker.device.ownsResource(resource, tracker.frameSerial))
+    {
+        R_ERROR("Vulkan", "Indirect commands require a buffer owned by this device.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return false;
+    }
+    auto* buffer = static_cast<VulkanResource*>(resource);
+    const U64 size = buffer->getDescription().width;
+    if (!buffer->isBuffer() || !(buffer->getDescription().usage & ResourceUsage_IndirectBuffer) ||
+        offset % 4 || offset >= size ||
+        (count > 1 && (stride % 4 || stride < argumentSize)) ||
+        (count && (U64(count - 1) * stride + argumentSize > size - offset)))
+    {
+        R_ERROR("Vulkan", "Invalid indirect buffer usage, offset, stride, or range.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return false;
+    }
+    return true;
+}
+
+void VulkanCommandListEncoder::encodeIndirectDraw(const CommandStreamChunk& chunk, UPtr address,
+    StateTracker& tracker, bool indexed)
+{
+    if (!(tracker.queueFlags & VK_QUEUE_GRAPHICS_BIT) ||
+        (!isInRenderPass() && !(chunk.type == CommandType_Bundle && (chunk.flags & CommandStreamChunk::Flag_InRenderPass))) ||
+        !m_currentPipeline.isValid() || m_currentPipeline.type != PipelineType_Graphics ||
+        (indexed && !m_indexElementSize))
+    {
+        R_ERROR("Vulkan", "Indirect draw requires a graphics queue, render pass, graphics pipeline, and an index buffer when indexed.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    const auto* command = reinterpret_cast<const DrawIndirectCommand*>(address + sizeof(CommandHeader));
+    const U32 argumentSize = indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+    if (!validateIndirectBuffer(tracker, command->buffer, command->offset, command->drawCount, command->stride, argumentSize))
+        return;
+    VkPhysicalDeviceFeatures features = {};
+    vkGetPhysicalDeviceFeatures(tracker.device.getAdapter()->get(), &features);
+    const auto limits = VulkanAdapter::gatherProperties(tracker.device.getAdapter()->get()).limits;
+    if (command->drawCount > limits.maxDrawIndirectCount || (command->drawCount > 1 && !features.multiDrawIndirect))
+    {
+        R_ERROR("Vulkan", "Indirect draw count exceeds device capabilities.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    if (!bindDescriptors(tracker)) return;
+    const VkBuffer buffer = static_cast<VulkanResource*>(command->buffer)->getAs<VkBuffer>();
+    if (indexed)
+        vkCmdDrawIndexedIndirect(tracker.commandbuffer, buffer, command->offset, command->drawCount, command->stride);
+    else
+        vkCmdDrawIndirect(tracker.commandbuffer, buffer, command->offset, command->drawCount, command->stride);
+}
+
+void VulkanCommandListEncoder::encodeDrawIndirect(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
+{
+    encodeIndirectDraw(chunk, address, tracker, false);
+}
+
+void VulkanCommandListEncoder::encodeDrawIndexedIndirect(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
+{
+    encodeIndirectDraw(chunk, address, tracker, true);
+}
+
+void VulkanCommandListEncoder::encodeDispatchMeshIndirect(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker)
+{
+    if (!(tracker.queueFlags & VK_QUEUE_GRAPHICS_BIT) ||
+        (!isInRenderPass() && !(chunk.type == CommandType_Bundle && (chunk.flags & CommandStreamChunk::Flag_InRenderPass))) ||
+        !m_currentPipeline.isValid() || m_currentPipeline.type != PipelineType_Mesh)
+    {
+        R_ERROR("Vulkan", "Indirect mesh dispatch requires a graphics queue, render pass, and mesh pipeline.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    const auto drawMeshTasks = reinterpret_cast<PFN_vkCmdDrawMeshTasksIndirectEXT>(
+        vkGetDeviceProcAddr(m_device, "vkCmdDrawMeshTasksIndirectEXT"));
+    if (!drawMeshTasks)
+    {
+        R_ERROR("Vulkan", "Indirect mesh dispatch is not enabled on this device.");
+        m_result = VK_ERROR_INITIALIZATION_FAILED;
+        return;
+    }
+    const auto* command = reinterpret_cast<const DispatchMeshIndirectCommand*>(address + sizeof(CommandHeader));
+    if (!validateIndirectBuffer(tracker, command->buffer, command->offset, 1, 0, sizeof(VkDrawMeshTasksIndirectCommandEXT)) ||
+        !bindDescriptors(tracker))
+        return;
+    drawMeshTasks(tracker.commandbuffer, static_cast<VulkanResource*>(command->buffer)->getAs<VkBuffer>(),
+        command->offset, 1, sizeof(VkDrawMeshTasksIndirectCommandEXT));
+}
+
+static_assert(sizeof(DrawInstancedIndirectArguments) == sizeof(VkDrawIndirectCommand), "Indirect draw layout mismatch.");
+static_assert(sizeof(DrawIndexedInstancedIndirectArguments) == sizeof(VkDrawIndexedIndirectCommand), "Indexed indirect draw layout mismatch.");
+static_assert(sizeof(DispatchMeshIndirectArguments) == sizeof(VkDrawMeshTasksIndirectCommandEXT), "Indirect mesh layout mismatch.");
 
 void VulkanCommandListEncoder::encodeBindVertexBuffer(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
 {

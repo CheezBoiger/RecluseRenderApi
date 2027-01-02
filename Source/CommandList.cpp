@@ -447,6 +447,43 @@ void CommandList::drawInstanced(uint vertexCount, uint instanceCount, uint baseV
     m_primaryChunk.sizeBytes += CommandHeader::dataSize<DrawInstancedCommand>();
 }
 
+void CommandList::drawIndexedInstancedIndirect(Resource* buffer, U64 offset, U32 drawCount, U32 stride)
+{
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<DrawIndirectCommand>(), 1u);
+    header->opcode = CommandOpcode_DrawIndexedInstancedIndirect;
+    header->size = sizeof(DrawIndirectCommand);
+    DrawIndirectCommand* command = CommandHeader::dataOffset<DrawIndirectCommand>(header);
+    command->buffer = buffer;
+    command->offset = offset;
+    command->drawCount = drawCount;
+    command->stride = stride;
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<DrawIndirectCommand>();
+}
+
+void CommandList::drawInstancedIndirect(Resource* buffer, U64 offset, U32 drawCount, U32 stride)
+{
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<DrawIndirectCommand>(), 1u);
+    header->opcode = CommandOpcode_DrawInstancedIndirect;
+    header->size = sizeof(DrawIndirectCommand);
+    DrawIndirectCommand* command = CommandHeader::dataOffset<DrawIndirectCommand>(header);
+    command->buffer = buffer;
+    command->offset = offset;
+    command->drawCount = drawCount;
+    command->stride = stride;
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<DrawIndirectCommand>();
+}
+
+void CommandList::dispatchMeshIndirect(Resource* buffer, U64 offset)
+{
+    CommandHeader* header = (CommandHeader*)m_commandAllocator.allocate(CommandHeader::dataSize<DispatchMeshIndirectCommand>(), 1u);
+    header->opcode = CommandOpcode_DispatchMeshIndirect;
+    header->size = sizeof(DispatchMeshIndirectCommand);
+    DispatchMeshIndirectCommand* command = CommandHeader::dataOffset<DispatchMeshIndirectCommand>(header);
+    command->buffer = buffer;
+    command->offset = offset;
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<DispatchMeshIndirectCommand>();
+}
+
 void CommandList::transitionResources(ResourceTransition* transitions, uint numTransitions)
 {
     // TODO: Make database from the top level. not for native API, that handles resource transition state tracking.

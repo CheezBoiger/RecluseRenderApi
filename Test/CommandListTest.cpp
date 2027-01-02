@@ -117,6 +117,47 @@ TEST(CommandListTest, RecordsIndexedBufferBindings)
     EXPECT_EQ(draw->startInstance, 5u);
 }
 
+TEST(CommandListTest, RecordsIndirectCommands)
+{
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    list.begin();
+    list.drawInstancedIndirect(nullptr, 12, 3, 32);
+    list.drawIndexedInstancedIndirect(nullptr, 44, 2, 24);
+    list.dispatchMeshIndirect(nullptr, 100);
+    list.end();
+
+    UPtr cursor = list.getPrimaryChunk().baseAddress + sizeof(CommandHeader);
+    auto* header = reinterpret_cast<CommandHeader*>(cursor);
+    ASSERT_EQ(header->opcode, CommandOpcode_DrawInstancedIndirect);
+    ASSERT_EQ(header->size, sizeof(DrawIndirectCommand));
+    auto* draw = CommandHeader::dataOffset<DrawIndirectCommand>(header);
+    EXPECT_EQ(draw->buffer, nullptr);
+    EXPECT_EQ(draw->offset, 12u);
+    EXPECT_EQ(draw->drawCount, 3u);
+    EXPECT_EQ(draw->stride, 32u);
+    cursor += CommandHeader::packetSizeBytes(header);
+    header = reinterpret_cast<CommandHeader*>(cursor);
+    ASSERT_EQ(header->opcode, CommandOpcode_DrawIndexedInstancedIndirect);
+    ASSERT_EQ(header->size, sizeof(DrawIndirectCommand));
+    draw = CommandHeader::dataOffset<DrawIndirectCommand>(header);
+    EXPECT_EQ(draw->buffer, nullptr);
+    EXPECT_EQ(draw->offset, 44u);
+    EXPECT_EQ(draw->drawCount, 2u);
+    EXPECT_EQ(draw->stride, 24u);
+    cursor += CommandHeader::packetSizeBytes(header);
+    header = reinterpret_cast<CommandHeader*>(cursor);
+    ASSERT_EQ(header->opcode, CommandOpcode_DispatchMeshIndirect);
+    ASSERT_EQ(header->size, sizeof(DispatchMeshIndirectCommand));
+    const auto* mesh = CommandHeader::dataOffset<DispatchMeshIndirectCommand>(header);
+    EXPECT_EQ(mesh->buffer, nullptr);
+    EXPECT_EQ(mesh->offset, 100u);
+    cursor += CommandHeader::packetSizeBytes(header);
+    header = reinterpret_cast<CommandHeader*>(cursor);
+    EXPECT_EQ(header->opcode, CommandOpcode_End);
+    EXPECT_EQ(cursor + sizeof(CommandHeader), list.getPrimaryChunk().baseAddress + list.getPrimaryChunk().sizeBytes);
+}
+
 TEST(CommandListTest, RecordsRayDispatch)
 {
     memory_arena arena(R_MB(16));

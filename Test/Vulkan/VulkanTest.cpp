@@ -9,6 +9,7 @@
 
 #include <Platform/Vulkan/VulkanDevice.hpp>
 #include <Platform/Vulkan/VulkanFrameProcess.hpp>
+#include <Platform/Vulkan/VulkanAdapter.hpp>
 
 #include <gtest/gtest.h>
 #include <memory>
@@ -1560,6 +1561,124 @@ TEST_F(VulkanPipelineTest, DrawReadsDescriptorTable)
     EXPECT_EQ(device->freePipeline(samplePipeline), RecluseResult_Ok);
     EXPECT_EQ(device->freeDescriptorLayout(drawLayout), RecluseResult_Ok);
     EXPECT_EQ(device->freeDescriptorLayout(sampleLayout), RecluseResult_Ok);
+}
+
+TEST_F(VulkanPipelineTest, IndirectDrawsRenderAndRejectInvalidArguments)
+{
+    if (!initializeDevice(false, false, true))
+        GTEST_SKIP() << "Vulkan device or validation layer is unavailable.";
+
+    PipelineDescription graphics(PipelineType_Graphics);
+    graphics.info.graphics.vs = makeShaderDescription(descriptorDrawVertexShader, sizeof(descriptorDrawVertexShader));
+    graphics.info.graphics.ps = makeShaderDescription(VulkanTestShaders::fragment, sizeof(VulkanTestShaders::fragment));
+    graphics.info.graphics.numColorAttachments = 1;
+    graphics.info.graphics.colorAttachmentFormats[0] = ResourceFormat_R8G8B8A8_Unorm;
+    Pipeline pipeline = device->createPipeline(graphics);
+    ASSERT_TRUE(pipeline.isValid());
+
+    Resource::Description description = {};
+    description.type = ResourceType_Buffer;
+    description.width = 72;
+    description.memoryUsage = ResourceMemoryUsage_Dynamic;
+    description.usage = ResourceUsage_IndirectBuffer;
+    U32 arguments[18] = { 0, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0 };
+    Resource* indirect = device->createResource(description);
+    ASSERT_NE(indirect, nullptr);
+    Resource::Description uploadDescription = copyBufferDescription(sizeof(arguments), ResourceMemoryUsage_Dynamic);
+    Resource* upload = device->createResource(uploadDescription, arguments, sizeof(arguments));
+    ASSERT_NE(upload, nullptr);
+    description.width = 6;
+    description.usage = ResourceUsage_IndexBuffer;
+    U16 indices[] = { 0, 1, 2 };
+    Resource* index = device->createResource(description, indices, sizeof(indices));
+    ASSERT_NE(index, nullptr);
+    description.type = ResourceType_Texture2D;
+    description.width = description.height = 4;
+    description.depthOrArraySize = 1;
+    description.format = ResourceFormat_R8G8B8A8_Unorm;
+    description.usage = ResourceUsage_RenderTarget;
+    description.memoryUsage = ResourceMemoryUsage_Default;
+    Resource* image = device->createResource(description);
+    ASSERT_NE(image, nullptr);
+    ResourceViewDescription view = {};
+    view.type = ResourceViewType_RenderTarget;
+    view.dimension = ResourceViewDimension_2D;
+    view.format = description.format;
+    view.texture.mipLevelCount = view.texture.arrayLayerCount = 1;
+    ResourceView target = image->asView(view);
+    ASSERT_NE(target, 0u);
+    Resource* readback = device->createResource(copyBufferDescription(64, ResourceMemoryUsage_Readback));
+    ASSERT_NE(readback, nullptr);
+    FrameProcess::Description frameDescription = {};
+    frameDescription.maxFramesInFlight = 1;
+    frameDescription.numCommandListJobThreads = 1;
+    frameProcess = device->createFrameProcess(frameDescription);
+    ASSERT_NE(frameProcess, nullptr);
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    CommandList* lists[] = { &list };
+    VkPhysicalDeviceFeatures features = {};
+    auto* nativeDevice = static_cast<Vulkan::VulkanDevice*>(device);
+    vkGetPhysicalDeviceFeatures(nativeDevice->getAdapter()->get(), &features);
+    for (U32 mode = 0; mode < 12; ++mode)
+    {
+        if ((mode == 8 || mode == 9) && !features.multiDrawIndirect) continue;
+        if (mode) list.reset();
+        list.begin();
+        list.transition(upload, ResourceState_CopySource);
+        list.transition(indirect, ResourceState_CopyDestination);
+        list.copyBuffer(indirect, upload);
+        list.transition(indirect, ResourceState_IndirectBuffer);
+        list.transition(image, ResourceState_RenderTarget);
+        list.bindRenderTargets(&target, 1);
+        const float clear[] = { 0, 0, 0, 1 };
+        list.clearRenderTarget(0, clear, { 0, 0, 4, 4 });
+        list.setViewport({ 0, 0, 4, 4, 0, 1 });
+        list.setScissor({ 0, 0, 4, 4 });
+        list.bindPipeline(pipeline);
+        if (mode == 1 || mode == 7 || mode == 9) list.bindIndexBuffer(index, IndexType_Unsigned16);
+        switch (mode)
+        {
+            case 0: list.drawInstancedIndirect(indirect, 16, 1, 0); break;
+            case 1: list.drawIndexedInstancedIndirect(indirect, 52, 1, 0); break;
+            case 2: list.drawInstancedIndirect(nullptr, 0, 1, 0); break;
+            case 3: list.drawInstancedIndirect(index, 0, 1, 0); break;
+            case 4: list.drawInstancedIndirect(indirect, 2, 1, 0); break;
+            case 5: list.drawInstancedIndirect(indirect, 60, 1, 0); break;
+            case 6: list.drawInstancedIndirect(indirect, 0, 2, 12); break;
+            case 7: list.drawIndexedInstancedIndirect(indirect, 56, 1, 0); break;
+            case 8: list.drawInstancedIndirect(indirect, 0, 2, 16); break;
+            case 9: list.drawIndexedInstancedIndirect(indirect, 32, 2, 20); break;
+            case 10: list.drawIndexedInstancedIndirect(indirect, 52, 1, 0); break;
+            case 11: list.drawInstancedIndirect(indirect, 0, 2, 17); break;
+        }
+        if (mode < 2 || mode == 8 || mode == 9)
+        {
+            list.transition(image, ResourceState_CopySource);
+            list.transition(readback, ResourceState_CopyDestination);
+            list.copyResource(readback, image);
+        }
+        list.end();
+        frameProcess->beginFrame({});
+        EXPECT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1),
+            (mode < 2 || mode == 8 || mode == 9) ? RecluseResult_Ok : RecluseResult_Failed) << mode;
+        EXPECT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        if (mode < 2 || mode == 8 || mode == 9)
+        {
+            ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+            const auto pixels = readBack(readback, 64);
+            ASSERT_EQ(pixels.size(), 64u);
+            EXPECT_EQ(pixels[0], 255u) << mode;
+            EXPECT_EQ(pixels[1], 255u) << mode;
+            EXPECT_EQ(pixels[2], 255u) << mode;
+        }
+    }
+    EXPECT_EQ(device->freeResource(indirect), RecluseResult_Ok);
+    EXPECT_EQ(device->freeResource(upload), RecluseResult_Ok);
+    EXPECT_EQ(device->freeResource(index), RecluseResult_Ok);
+    EXPECT_EQ(device->freeResource(image), RecluseResult_Ok);
+    EXPECT_EQ(device->freeResource(readback), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(pipeline), RecluseResult_Ok);
 }
 
 TEST_F(VulkanPipelineTest, RejectsInvalidGeometryBufferBindings)
@@ -4535,6 +4654,114 @@ TEST_F(VulkanPipelineTest, CreateMeshPipeline)
     Pipeline pipeline = device->createPipeline(description);
     ASSERT_TRUE(pipeline.isValid());
     EXPECT_NE(pipeline.getId(), 0u);
+}
+
+TEST_F(VulkanPipelineTest, MeshIndirectDispatchAndValidation)
+{
+    if (!initializeDevice(true, false, true))
+        GTEST_SKIP() << "Vulkan validation or mesh/task shader support is unavailable.";
+    DescriptorTableLayout entry = { DescriptorType_ConstantBuffer, ResourceViewDimension_Buffer, 0, 0, 1 };
+    DescriptorLayoutHandle layout = device->createDescriptorLayout(&entry, 1);
+    ASSERT_TRUE(layout.isValid());
+    RasterState raster = {};
+    raster.cullMode = CullMode_None;
+    raster.frontFace = FrontFace_Clockwise;
+    raster.polygonMode = PolygonMode_Fill;
+    raster.lineWidth = 1.0f;
+    PipelineDescription mesh(PipelineType_Mesh);
+    mesh.layoutHandle = layout;
+    mesh.info.mesh.as = makeShaderDescription(rotatingBoxTaskShader, sizeof(rotatingBoxTaskShader));
+    mesh.info.mesh.ms = makeShaderDescription(rotatingBoxMeshShader, sizeof(rotatingBoxMeshShader));
+    mesh.info.mesh.ps = makeShaderDescription(rotatingBoxFragmentShader, sizeof(rotatingBoxFragmentShader));
+    mesh.info.mesh.rasterState = &raster;
+    mesh.info.mesh.numColorAttachments = 1;
+    mesh.info.mesh.colorAttachmentFormats[0] = ResourceFormat_R8G8B8A8_Unorm;
+    Pipeline pipeline = device->createPipeline(mesh);
+    ASSERT_TRUE(pipeline.isValid());
+    Resource::Description description = {};
+    description.type = ResourceType_Buffer;
+    description.width = 28;
+    description.memoryUsage = ResourceMemoryUsage_Dynamic;
+    description.usage = ResourceUsage_IndirectBuffer;
+    U32 arguments[] = { 0, 1, 1, 1, 0, 0, 0 };
+    Resource* indirect = device->createResource(description, arguments, sizeof(arguments));
+    ASSERT_NE(indirect, nullptr);
+    description.type = ResourceType_Texture2D;
+    description.width = description.height = 16;
+    description.depthOrArraySize = 1;
+    description.format = ResourceFormat_R8G8B8A8_Unorm;
+    description.usage = ResourceUsage_RenderTarget;
+    description.memoryUsage = ResourceMemoryUsage_Default;
+    Resource* image = device->createResource(description);
+    ASSERT_NE(image, nullptr);
+    ResourceViewDescription view = {};
+    view.type = ResourceViewType_RenderTarget;
+    view.dimension = ResourceViewDimension_2D;
+    view.format = description.format;
+    view.texture.mipLevelCount = view.texture.arrayLayerCount = 1;
+    ResourceView target = image->asView(view);
+    ASSERT_NE(target, 0u);
+    Resource* readback = device->createResource(copyBufferDescription(16 * 16 * 4, ResourceMemoryUsage_Readback));
+    ASSERT_NE(readback, nullptr);
+    FrameProcess::Description frameDescription = {};
+    frameDescription.maxFramesInFlight = 1;
+    frameDescription.numCommandListJobThreads = 1;
+    frameProcess = device->createFrameProcess(frameDescription);
+    ASSERT_NE(frameProcess, nullptr);
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    CommandList* lists[] = { &list };
+    for (U32 mode = 0; mode < 5; ++mode)
+    {
+        if (mode) list.reset();
+        list.begin();
+        list.transition(indirect, ResourceState_IndirectBuffer);
+        if (mode != 3)
+        {
+            list.transition(image, ResourceState_RenderTarget);
+            list.bindRenderTargets(&target, 1);
+        }
+        if (mode != 3)
+        {
+            const float clear[] = { 0, 0, 0, 1 };
+            list.clearRenderTarget(0, clear, { 0, 0, 16, 16 });
+        }
+        list.setViewport({ 0, 0, 16, 16, 0, 1 });
+        list.setScissor({ 0, 0, 16, 16 });
+        list.bindPipeline(pipeline);
+        const float constants[] = { 1, 0, 1, 0 };
+        ResourceView uniform = list.allocateConstantBuffer(constants, sizeof(constants));
+        list.bindResourceTable(&uniform, sizeof(uniform));
+        list.dispatchMeshIndirect(mode == 2 ? nullptr : indirect, mode == 1 ? 20 : (mode == 4 ? 16 : 4));
+        if (mode == 0 || mode == 4)
+        {
+            list.transition(image, ResourceState_CopySource);
+            list.transition(readback, ResourceState_CopyDestination);
+            list.copyResource(readback, image);
+        }
+        list.end();
+        frameProcess->beginFrame({});
+        EXPECT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1),
+            (mode == 0 || mode == 4) ? RecluseResult_Ok : RecluseResult_Failed) << mode;
+        EXPECT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+        if (mode == 0 || mode == 4)
+        {
+            ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+            const auto pixels = readBack(readback, 16 * 16 * 4);
+            ASSERT_EQ(pixels.size(), 16u * 16u * 4u);
+            U32 colored = 0;
+            for (size_t i = 0; i < pixels.size(); i += 4)
+                colored += (pixels[i] || pixels[i + 1] || pixels[i + 2]) ? 1 : 0;
+            if (mode == 0) EXPECT_GT(colored, 0u);
+            else EXPECT_EQ(colored, 0u);
+        }
+    }
+    ASSERT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+    EXPECT_EQ(device->freeResource(indirect), RecluseResult_Ok);
+    EXPECT_EQ(device->freeResource(image), RecluseResult_Ok);
+    EXPECT_EQ(device->freeResource(readback), RecluseResult_Ok);
+    EXPECT_EQ(device->freePipeline(pipeline), RecluseResult_Ok);
+    EXPECT_EQ(device->freeDescriptorLayout(layout), RecluseResult_Ok);
 }
 
 TEST_F(VulkanPipelineTest, RejectsInvalidMeshDispatch)

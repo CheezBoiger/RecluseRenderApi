@@ -86,6 +86,23 @@ struct BindingInput
     uint sizeBytes;
 };
 
+struct DrawInstancedIndirectArguments
+{
+    U32 vertexCount, instanceCount, firstVertex, firstInstance;
+};
+
+struct DrawIndexedInstancedIndirectArguments
+{
+    U32 indexCount, instanceCount, firstIndex;
+    I32 baseVertex;
+    U32 firstInstance;
+};
+
+struct DispatchMeshIndirectArguments
+{
+    U32 x, y, z;
+};
+
 // CommandList is actually a recorder, which handles command list generation from the application.
 // This list is then processed by specific platforms without needing to do too many 
 // vtable lookups per drawcall.
@@ -142,9 +159,16 @@ public:
     // Image data in buffers is tightly packed, one array layer after another.
     void copyResource(Resource* destination, Resource* source);
 
+    // Indirect buffers need ResourceUsage_IndirectBuffer and ResourceState_IndirectBuffer,
+    // and must remain alive through encoding and GPU completion. Offsets are 4-byte aligned.
+    // For multiple draws, stride is 4-byte aligned and at least the argument size; Vulkan
+    // additionally requires multiDrawIndirect support and drawCount <= maxDrawIndirectCount.
+    // Argument contents, including draw ranges and mesh workgroup limits, must be valid on the GPU.
+    // On Vulkan, nonzero firstInstance requires the drawIndirectFirstInstance feature.
     void drawIndexedInstancedIndirect(Resource* buffer, U64 offset, U32 drawCount, U32 stride);
     void drawInstancedIndirect(Resource* buffer, U64 offset, U32 drawCount, U32 stride);
     void dispatchIndirect(Resource* buffer, U64 offset);
+    // Executes one DispatchMeshIndirectArguments record.
     void dispatchMeshIndirect(Resource* buffer, U64 offset);
 
     // Bind render targets to the command list. This will bind the render targets to the command list, and will also bind the depth stencil if provided.

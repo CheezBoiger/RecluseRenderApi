@@ -46,6 +46,7 @@ enum CommandOpcode : u16
     CommandOpcode_DrawInstancedIndirect,
     CommandOpcode_DispatchIndirect,
     CommandOpcode_DispatchMeshIndirect,
+    CommandOpcode_DispatchRaysIndirect,
 
     CommandOpcode_SetViewport,
     CommandOpcode_SetScissor,
@@ -171,6 +172,20 @@ struct DispatchCommand
     U32             x;
     U32             y;
     U32             z;
+};
+
+struct DrawIndirectCommand
+{
+    Resource*       buffer;
+    U64             offset;
+    U32             drawCount;
+    U32             stride;
+};
+
+struct DispatchMeshIndirectCommand
+{
+    Resource*       buffer;
+    U64             offset;
 };
 
 struct CopyBufferCommand

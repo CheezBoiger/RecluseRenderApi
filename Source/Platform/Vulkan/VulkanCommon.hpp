@@ -69,7 +69,10 @@ static VkPipelineStageFlags getDestinationPipelineStage(VkAccessFlags access)
 
     if (access & (VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT))
         flags |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-        
+
+    if (access & VK_ACCESS_INDIRECT_COMMAND_READ_BIT)
+        flags |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+
     if (access & VK_ACCESS_HOST_READ_BIT || access & VK_ACCESS_HOST_WRITE_BIT)
         flags |= VK_PIPELINE_STAGE_HOST_BIT;
 
