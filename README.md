@@ -1,5 +1,145 @@
 # Recluse Render API
 
+## Quick start: a Vulkan compute dispatch
+
+This Windows example creates a device and submits one compute workgroup without a
+window or swapchain. The shader deliberately does nothing: a successful run
+prints `Dispatch complete`, but produces no GPU output.
+
+You need a Vulkan-capable device and driver, the Vulkan SDK (for `glslc`), and a
+built RecluseFramework and RecluseRenderApi. Configure this repository with
+CMake's `RECLUSE_FRAMEWORK_PATH` and `RECLUSE_FRAMEWORK_BUILD_PATH` pointing to
+the framework source and build directories. Build the `RecluseRenderApi` and
+`RecluseVulkan` targets. For a console application, add these include paths:
+
+- This repository's `Include` and `Recluse\Build\Include\RecluseRenderApi`.
+- The framework source's `Include` and the framework build's
+  `Include\RecluseFramework`.
+
+Link `RecluseRenderApi.lib` and `RecluseFramework.lib`. Place
+`RecluseRenderApi.dll`, `RecluseVulkan.dll`, and `RecluseFramework.dll` next to
+the executable (or on its DLL search path), using matching build configurations.
+`Context::create` loads the Vulkan backend DLL at runtime.
+
+1. Save this shader as `hello.comp`:
+
+   ```glsl
+   #version 450
+   layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+   void main() {}
+   ```
+
+2. Generate a C array initializer containing SPIR-V. For example, from the
+   shader's directory in PowerShell:
+
+   ```powershell
+   & "$env:VULKAN_SDK\Bin\glslc.exe" --target-env=vulkan1.2 -mfmt=c hello.comp -o hello.inc
+   ```
+
+3. Save the following as `main.cpp` next to `hello.inc`, build it as the console
+   application described above, and run it:
+
+   ```cpp
+   #include <Recluse/RenderApi/Context.hpp>
+   #include <cstdint>
+   #include <iostream>
+   #include <vector>
+
+   using namespace Recluse;
+   using namespace Recluse::RenderApi;
+
+   const uint32_t shaderCode[] =
+   #include "hello.inc"
+   ;
+
+   int main()
+   {
+       Context* context = nullptr;
+       Adapter* adapter = nullptr;
+       Device* device = nullptr;
+       FrameProcess* frames = nullptr;
+       Pipeline pipeline;
+
+       auto check = [](ResultCode result, const char* operation) {
+           if (result == RecluseResult_Ok) return true;
+           std::cerr << operation << " failed: " << static_cast<int>(result) << '\n';
+           return false;
+       };
+       auto fail = [](const char* message) {
+           std::cerr << message << '\n';
+           return false;
+       };
+
+       bool ok = [&]() {
+           Context::Description contextDesc = {};
+           contextDesc.applicationName = "ComputeQuickStart";
+           contextDesc.engineName = "Recluse";
+           context = Context::create(Api::Vulkan, contextDesc);
+           if (!context || !context->isValid()) return fail("Vulkan context creation failed");
+
+           const u32 count = context->enumerateAdapterInformation(nullptr, 0);
+           if (!count) return fail("No Vulkan adapters found");
+           std::vector<Adapter::Information> adapters(count);
+           if (!context->enumerateAdapterInformation(adapters.data(), count))
+               return fail("Adapter enumeration failed");
+           adapter = context->createAdapter(adapters[0].index);
+           if (!adapter) return fail("Adapter creation failed");
+
+           CommandQueueType queue = CommandQueueType_Compute;
+           Device::Description deviceDesc = {};
+           deviceDesc.queueTypes = &queue;
+           deviceDesc.queueTypeCount = 1;
+           device = adapter->createDevice(deviceDesc);
+           if (!device) return fail("Compute device creation failed");
+
+           PipelineDescription pipelineDesc(PipelineType_Compute);
+           pipelineDesc.info.compute.cs.byteCode = reinterpret_cast<const char*>(shaderCode);
+           pipelineDesc.info.compute.cs.byteCodeSizeBytes = static_cast<U32>(sizeof(shaderCode));
+           pipelineDesc.info.compute.cs.entryPoint = "main";
+           pipeline = device->createPipeline(pipelineDesc);
+           if (!pipeline.isValid()) return fail("Compute pipeline creation failed");
+
+           FrameProcess::Description frameDesc = {};
+           frameDesc.maxFramesInFlight = 1;
+           frameDesc.numCommandListJobThreads = 1;
+           frames = device->createFrameProcess(frameDesc);
+           if (!frames) return fail("Frame process creation failed");
+
+           memory_arena arena(R_MB(16));
+           CommandList list(arena);
+           list.begin();
+           list.bindPipeline(pipeline);
+           list.dispatch(1, 1, 1);
+           list.end();
+
+           CommandList* lists[] = { &list };
+           frames->beginFrame({});
+           const ResultCode submitted = frames->submitCommandLists(CommandQueueType_Compute, lists, 1);
+           const ResultCode processed = device->processFrame(frames->endFrame());
+           const ResultCode idle = frames->waitIdle();
+           bool success = check(submitted, "submitCommandLists");
+           success = check(processed, "processFrame") && success;
+           success = check(idle, "waitIdle") && success;
+           return success;
+       }();
+
+       if (pipeline.isValid()) ok = check(device->freePipeline(pipeline), "freePipeline") && ok;
+       if (frames) ok = check(device->freeFrameProcess(frames), "freeFrameProcess") && ok;
+       if (device) ok = check(adapter->freeDevice(device), "freeDevice") && ok;
+       if (adapter) ok = check(context->freeAdapter(adapter), "freeAdapter") && ok;
+       if (context) ok = check(Context::free(context), "Context::free") && ok;
+       if (ok) std::cout << "Dispatch complete\n";
+       return ok ? 0 : 1;
+   }
+   ```
+
+The first adapter is selected for simplicity; device creation can fail if it
+cannot provide a compute queue. `dispatch(1, 1, 1)` specifies workgroup counts,
+not individual thread counts; the shader's `local_size` specifies the threads
+per workgroup. The command list and its arena stay alive through submission and
+GPU completion. For useful work, add resources and shader bindings as described
+below, and wait for GPU completion before reading results or freeing resources.
+
 ## Vulkan descriptor layouts and tables
 
 Create a descriptor layout with `Device::createDescriptorLayout` and pass the

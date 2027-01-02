@@ -384,7 +384,8 @@ class VulkanPipelineTest : public ::testing::Test
 {
 protected:
     void runRotatingBox(bool mesh);
-    bool initializeDevice(Bool enableMeshShaders = false, Bool enableRayTracing = false, Bool enableValidation = false)
+    bool initializeDevice(Bool enableMeshShaders = false, Bool enableRayTracing = false, Bool enableValidation = false,
+        Bool enablePipelineCaching = false)
     {
         Context::Description contextDescription = {};
         contextDescription.applicationName = "PipelineTests";
@@ -414,6 +415,7 @@ protected:
         deviceDescription.queueTypeCount = static_cast<u32>(sizeof(queues) / sizeof(queues[0]));
         deviceDescription.enableMeshShaders = enableMeshShaders;
         deviceDescription.enableRayTracing = enableRayTracing;
+        deviceDescription.enablePipelineCaching = enablePipelineCaching;
         device = adapter->createDevice(deviceDescription);
         return device != nullptr;
     }
@@ -454,6 +456,8 @@ TEST_F(VulkanPipelineTest, CreateComputePipeline)
     if (!initializeDevice())
         GTEST_SKIP() << "Vulkan device is unavailable for pipeline tests.";
 
+    auto* nativeDevice = static_cast<Vulkan::VulkanDevice*>(device);
+    EXPECT_EQ(nativeDevice->getPipelineSystem().getCache(), VK_NULL_HANDLE);
     PipelineDescription description(PipelineType_Compute, "ComputePipelineTest");
     description.allowCaching = false;
     description.info.compute.cs = makeShaderDescription(VulkanTestShaders::compute, sizeof(VulkanTestShaders::compute));
@@ -461,6 +465,97 @@ TEST_F(VulkanPipelineTest, CreateComputePipeline)
     Pipeline pipeline = device->createPipeline(description);
     ASSERT_TRUE(pipeline.isValid());
     EXPECT_NE(pipeline.getId(), 0u);
+}
+
+TEST_F(VulkanPipelineTest, CreatesPipelineCacheWhenEnabled)
+{
+    if (!initializeDevice(false, false, false, true))
+        GTEST_SKIP() << "Vulkan device is unavailable for pipeline tests.";
+
+    auto* nativeDevice = static_cast<Vulkan::VulkanDevice*>(device);
+    const VkPipelineCache cache = nativeDevice->getPipelineSystem().getCache();
+    ASSERT_NE(cache, VK_NULL_HANDLE);
+    size_t size = 0;
+    EXPECT_EQ(vkGetPipelineCacheData(nativeDevice->get(), cache, &size, nullptr), VK_SUCCESS);
+}
+
+TEST_F(VulkanPipelineTest, ComputePipelineCacheReportsReuse)
+{
+    if (!initializeDevice(false, false, false, true))
+        GTEST_SKIP() << "Vulkan device is unavailable for pipeline tests.";
+
+    auto* nativeDevice = static_cast<Vulkan::VulkanDevice*>(device);
+    auto* nativeAdapter = static_cast<Vulkan::VulkanAdapter*>(adapter);
+    VkPhysicalDeviceProperties properties = {};
+    vkGetPhysicalDeviceProperties(nativeAdapter->get(), &properties);
+    if (properties.apiVersion < VK_API_VERSION_1_3)
+        GTEST_SKIP() << "Pipeline creation feedback requires Vulkan 1.3.";
+
+    const VkPipelineCache cache = nativeDevice->getPipelineSystem().getCache();
+    ASSERT_NE(cache, VK_NULL_HANDLE);
+    PipelineDescription description(PipelineType_Compute, "ComputePipelineCacheTest");
+    description.allowCaching = true;
+    description.info.compute.cs = makeShaderDescription(VulkanTestShaders::compute, sizeof(VulkanTestShaders::compute));
+    Pipeline pipeline = device->createPipeline(description);
+    ASSERT_TRUE(pipeline.isValid());
+    const auto nativePipeline = nativeDevice->getPipelineSystem().getPipeline(pipeline.getId());
+    ASSERT_TRUE(nativePipeline.isValid());
+
+    VkShaderModuleCreateInfo moduleInfo = {};
+    moduleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    moduleInfo.codeSize = sizeof(VulkanTestShaders::compute);
+    moduleInfo.pCode = VulkanTestShaders::compute;
+    VkShaderModule module = VK_NULL_HANDLE;
+    ASSERT_EQ(vkCreateShaderModule(nativeDevice->get(), &moduleInfo, nullptr, &module), VK_SUCCESS);
+
+    VkPipelineCreationFeedback feedback = {};
+    VkPipelineCreationFeedbackCreateInfo feedbackInfo = {};
+    feedbackInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO;
+    feedbackInfo.pPipelineCreationFeedback = &feedback;
+    VkComputePipelineCreateInfo pipelineInfo = {};
+    pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pipelineInfo.pNext = &feedbackInfo;
+    pipelineInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pipelineInfo.stage.module = module;
+    pipelineInfo.stage.pName = "main";
+    pipelineInfo.layout = nativePipeline.layout->getHandle();
+    VkPipelineCacheCreateInfo cacheInfo = {};
+    cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    VkPipelineCache controlCache = VK_NULL_HANDLE;
+    const VkResult cacheResult = vkCreatePipelineCache(nativeDevice->get(), &cacheInfo, nullptr, &controlCache);
+    if (cacheResult != VK_SUCCESS)
+    {
+        vkDestroyShaderModule(nativeDevice->get(), module, nullptr);
+        FAIL() << "Failed to create control cache: " << cacheResult;
+    }
+    const auto createProbe = [&](VkPipelineCache probeCache, VkPipelineCreationFeedback& output) {
+        output = {};
+        feedbackInfo.pPipelineCreationFeedback = &output;
+        VkPipeline probe = VK_NULL_HANDLE;
+        const VkResult result = vkCreateComputePipelines(nativeDevice->get(), probeCache, 1, &pipelineInfo, nullptr, &probe);
+        if (probe != VK_NULL_HANDLE)
+            vkDestroyPipeline(nativeDevice->get(), probe, nullptr);
+        return result;
+    };
+    VkPipelineCreationFeedback warmupFeedback = {}, controlFeedback = {};
+    const VkResult result = createProbe(cache, feedback);
+    const VkResult warmupResult = createProbe(controlCache, warmupFeedback);
+    const VkResult controlResult = createProbe(controlCache, controlFeedback);
+    vkDestroyPipelineCache(nativeDevice->get(), controlCache, nullptr);
+    vkDestroyShaderModule(nativeDevice->get(), module, nullptr);
+    ASSERT_EQ(result, VK_SUCCESS);
+    ASSERT_EQ(warmupResult, VK_SUCCESS);
+    ASSERT_EQ(controlResult, VK_SUCCESS);
+    ASSERT_EQ(device->freePipeline(pipeline), RecluseResult_Ok);
+
+    const VkPipelineCreationFeedbackFlags hitFlags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT |
+        VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+    if (!(warmupFeedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) ||
+        (warmupFeedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) ||
+        (controlFeedback.flags & hitFlags) != hitFlags)
+        GTEST_SKIP() << "Driver feedback cannot distinguish a cold cache from a warmed cache.";
+    EXPECT_EQ(feedback.flags & hitFlags, hitFlags);
 }
 
 TEST_F(VulkanPipelineTest, DescriptorLayoutHandleCopiesInputAndCanBeFreed)

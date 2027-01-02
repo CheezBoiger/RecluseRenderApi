@@ -148,6 +148,7 @@ public:
     ResultCode  uncachePipeline(PipelineId id, Pipeline::StreamChunk* chunk);
 
     Bool        hasPipeline(PipelineId id) const { return m_pipelines.find(id) != m_pipelines.end(); }
+    VkPipelineCache getCache() const { return m_pipelineCache; }
 
     PipelineOut getPipeline(PipelineId id) const {
         auto it = m_pipelines.find(id);
