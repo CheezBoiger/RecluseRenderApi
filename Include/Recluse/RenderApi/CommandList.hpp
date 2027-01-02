@@ -200,6 +200,11 @@ public:
 
     void executeBundles(CommandList** bundles, U32 numBundles);
 
+    // Labels and RGBA colors are copied. Scopes may nest, but must be balanced before end().
+    // Vulkan emits them when Context::Description::enableDebugMarkers is enabled and supported.
+    void beginLabel(const char* label, const F32 color[4]);
+    void endLabel();
+
     // Allocates a constant buffer of at most 64 KB from command list memory, and returns a view for
     // resource tables bound by this list (not by other lists or bundles). It is valid until reset.
     // Write the constants through data before submitting the list, as they are copied to GPU
@@ -279,6 +284,8 @@ private:
 
     // RenderPass address.
     UPtr m_renderPassAddress;
+
+    U32 m_labelDepth = 0;
 
     // status of the command list.
     CommandListStatus m_status;

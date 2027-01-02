@@ -37,6 +37,8 @@ public:
     uint32_t        getApiVersionPatch() const { return VK_VERSION_PATCH(m_vulkanApiVersion); }
     VkInstance      getInstance() const { return m_instance; }
     bool            supportsExtendedColorSpaces() const { return m_extendedColorSpaces; }
+    PFN_vkCmdBeginDebugUtilsLabelEXT beginDebugLabel() const { return m_beginDebugLabel; }
+    PFN_vkCmdEndDebugUtilsLabelEXT endDebugLabel() const { return m_endDebugLabel; }
 
     VkSurfaceKHR    makeSurface(WindowHandle handle);
 
@@ -57,6 +59,8 @@ private:
     bool                                m_validationEnabled = false;
     DiagnosticCallback                  m_diagnosticCallback = nullptr;
     void*                               m_diagnosticUserData = nullptr;
+    PFN_vkCmdBeginDebugUtilsLabelEXT    m_beginDebugLabel = nullptr;
+    PFN_vkCmdEndDebugUtilsLabelEXT      m_endDebugLabel = nullptr;
 
     VkDebugUtilsMessengerEXT            m_debugMessenger;
     PFN_vkCreateDebugUtilsMessengerEXT  pfnCreateDebugUtilsMessengerEXT;

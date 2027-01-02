@@ -67,6 +67,11 @@ void CommandList::begin(const CommandList::BeginDescription& beginDescription)
 void CommandList::end()
 {
     R_ASSERT(m_status == CommandListStatus_Recording);
+    if (m_status != CommandListStatus_Recording || m_labelDepth != 0)
+    {
+        R_ERROR("RenderApi", "Cannot end command list while not recording or with open debug labels.");
+        return;
+    }
     CommandHeader* command = (CommandHeader*)m_commandAllocator.allocate(sizeof(CommandHeader), 1u);
     command->opcode = CommandOpcode_End;
     command->size = 0;
@@ -74,6 +79,55 @@ void CommandList::end()
     m_status = CommandListStatus_Ready;
 
     m_primaryChunk.sizeBytes += sizeof(CommandHeader);
+}
+
+void CommandList::beginLabel(const char* label, const F32 color[4])
+{
+    if (m_status != CommandListStatus_Recording || !label || !color || m_labelDepth == std::numeric_limits<U32>::max())
+    {
+        R_ERROR("RenderApi", "Invalid debug label or command list is not recording.");
+        return;
+    }
+    const size_t length = std::strlen(label) + 1;
+    char* snapshot = static_cast<char*>(m_resourceAllocator.allocate(length, 1));
+    if (!snapshot)
+    {
+        R_ERROR("RenderApi", "Failed to allocate debug label storage.");
+        return;
+    }
+    std::memcpy(snapshot, label, length);
+    CommandHeader* header = static_cast<CommandHeader*>(m_commandAllocator.allocate(CommandHeader::dataSize<BeginLabelCommand>(), 1u));
+    if (!header)
+    {
+        R_ERROR("RenderApi", "Failed to allocate debug label command.");
+        return;
+    }
+    header->opcode = CommandOpcode_BeginLabel;
+    header->size = sizeof(BeginLabelCommand);
+    BeginLabelCommand* command = CommandHeader::dataOffset<BeginLabelCommand>(header);
+    command->label = snapshot;
+    std::memcpy(command->color, color, sizeof(command->color));
+    m_primaryChunk.sizeBytes += CommandHeader::dataSize<BeginLabelCommand>();
+    ++m_labelDepth;
+}
+
+void CommandList::endLabel()
+{
+    if (m_status != CommandListStatus_Recording || m_labelDepth == 0)
+    {
+        R_ERROR("RenderApi", "No open debug label on a recording command list.");
+        return;
+    }
+    CommandHeader* header = static_cast<CommandHeader*>(m_commandAllocator.allocate(sizeof(CommandHeader), 1u));
+    if (!header)
+    {
+        R_ERROR("RenderApi", "Failed to allocate debug label command.");
+        return;
+    }
+    header->opcode = CommandOpcode_EndLabel;
+    header->size = 0;
+    m_primaryChunk.sizeBytes += sizeof(CommandHeader);
+    --m_labelDepth;
 }
 
 void CommandList::dispatch(U32 x, U32 y, U32 z)
@@ -627,6 +681,7 @@ void CommandList::reset()
         m_chunks.clear();
         m_status = CommandListStatus_Reset;
         m_renderPassAddress = false;
+        m_labelDepth = 0;
 
         m_primaryChunk.baseAddress = 0;
         m_primaryChunk.sizeBytes = 0;
@@ -648,7 +703,9 @@ CommandList::CommandList(CommandList&& other)
     , m_primaryChunk(other.m_primaryChunk)
     , m_chunks(std::move(other.m_chunks))
     , m_renderPassAddress(other.m_renderPassAddress)
+    , m_labelDepth(other.m_labelDepth)
 {
+    other.m_labelDepth                  = 0;
     other.m_id                          = kBadId;
     other.m_status                      = CommandListStatus_Reset;
     other.m_primaryChunk.baseAddress    = 0;
@@ -667,6 +724,8 @@ CommandList& CommandList::operator=(CommandList&& other)
         m_primaryChunk          = other.m_primaryChunk;
         m_chunks                = std::move(other.m_chunks);
         m_renderPassAddress     = other.m_renderPassAddress;
+        m_labelDepth            = other.m_labelDepth;
+        other.m_labelDepth      = 0;
         other.m_id              = kBadId;
         other.m_status          = CommandListStatus_Reset;
         other.m_primaryChunk.baseAddress    = 0;

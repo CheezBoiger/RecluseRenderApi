@@ -129,19 +129,11 @@ static std::vector<const char*> enumerateAndCheckExtensions(const Context::Descr
         extensionOptions.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
     }
 
-    if (description.enableDebugMarkers || description.enableValidation || description.diagnosticCallback)
-    {
-        // debug_utils is the modern updated extension debug handler over (debug_report and debug_marker)
-        // Should only be enabled if 1.0 is used.
-        if (apiVersion >= VK_API_VERSION_1_1) 
-        {
-            extensionOptions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-        }
-        else
-        {
-            extensionOptions.push_back(VK_EXT_DEBUG_REPORT_EXTENSION_NAME);
-        }
-    }
+    if (description.enableDebugMarkers ||
+        (apiVersion >= VK_API_VERSION_1_1 && (description.enableValidation || description.diagnosticCallback)))
+        extensionOptions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    if (apiVersion < VK_API_VERSION_1_1 && (description.enableValidation || description.diagnosticCallback))
+        extensionOptions.push_back(VK_EXT_DEBUG_REPORT_EXTENSION_NAME);
 
     std::vector<VkExtensionProperties> properties;
     uint32_t propertyCount = 0;
@@ -261,6 +253,21 @@ void VulkanContext::initialize(const Description& description)
 
         if (debugUtilsEnabled)
             queryCallbacks();
+
+        if (description.enableDebugMarkers)
+        {
+            if (debugUtilsEnabled)
+            {
+                m_beginDebugLabel = reinterpret_cast<PFN_vkCmdBeginDebugUtilsLabelEXT>(vkGetInstanceProcAddr(m_instance, "vkCmdBeginDebugUtilsLabelEXT"));
+                m_endDebugLabel = reinterpret_cast<PFN_vkCmdEndDebugUtilsLabelEXT>(vkGetInstanceProcAddr(m_instance, "vkCmdEndDebugUtilsLabelEXT"));
+            }
+            if (!m_beginDebugLabel || !m_endDebugLabel)
+            {
+                m_beginDebugLabel = nullptr;
+                m_endDebugLabel = nullptr;
+                R_WARN("Vulkan", "Requested debug markers are unavailable.");
+            }
+        }
 
         if (description.enableValidation || m_diagnosticCallback)
         {

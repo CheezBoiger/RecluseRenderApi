@@ -10,6 +10,7 @@
 #include <Platform/Vulkan/VulkanDevice.hpp>
 #include <Platform/Vulkan/VulkanFrameProcess.hpp>
 #include <Platform/Vulkan/VulkanAdapter.hpp>
+#include <Platform/Vulkan/VulkanContext.hpp>
 
 #include <gtest/gtest.h>
 #include <memory>
@@ -385,12 +386,13 @@ class VulkanPipelineTest : public ::testing::Test
 protected:
     void runRotatingBox(bool mesh);
     bool initializeDevice(Bool enableMeshShaders = false, Bool enableRayTracing = false, Bool enableValidation = false,
-        Bool enablePipelineCaching = false)
+        Bool enablePipelineCaching = false, Bool enableDebugMarkers = false)
     {
         Context::Description contextDescription = {};
         contextDescription.applicationName = "PipelineTests";
         contextDescription.engineName = "RecluseRenderApiTests";
         contextDescription.enableValidation = enableValidation;
+        contextDescription.enableDebugMarkers = enableDebugMarkers;
         context = Context::create(Api::Vulkan, contextDescription);
         if (!context || !context->isValid())
             return false;
@@ -449,6 +451,70 @@ ShaderDescription makeShaderDescription(const uint32_t* code, size_t codeSize)
     shader.entryPoint = "main";
     return shader;
 }
+}
+
+TEST_F(VulkanPipelineTest, SubmitsNestedLabelsInStaticListsAndBundles)
+{
+    if (!initializeDevice(false, false, true, false, true))
+        GTEST_SKIP() << "Vulkan device is unavailable.";
+    const auto* nativeContext = static_cast<Vulkan::VulkanContext*>(context);
+    if (!nativeContext->beginDebugLabel() || !nativeContext->endDebugLabel())
+        GTEST_SKIP() << "Vulkan debug labels are unavailable.";
+    FrameProcess::Description description = {};
+    description.maxFramesInFlight = 2;
+    description.numCommandListJobThreads = 2;
+    frameProcess = device->createFrameProcess(description);
+    ASSERT_NE(frameProcess, nullptr);
+    memory_arena arena(R_MB(32));
+    CommandList bundle(arena, R_MB(2), R_MB(1));
+    CommandList list(arena, R_MB(2), R_MB(1));
+    const F32 color[] = { 0.2f, 0.4f, 0.6f, 1.0f };
+    bundle.begin({ CommandType_Bundle, Instance_Static });
+    bundle.beginLabel("bundle", color);
+    bundle.endLabel();
+    bundle.end();
+    CommandList* bundles[] = { &bundle };
+    list.begin({ CommandType_Primary, Instance_Static });
+    list.beginLabel("outer", color);
+    list.beginLabel("inner", color);
+    list.executeBundles(bundles, 1);
+    list.endLabel();
+    list.endLabel();
+    list.end();
+    CommandList* lists[] = { &list };
+    for (int i = 0; i < 2; ++i)
+    {
+        frameProcess->beginFrame({});
+        ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
+        ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+    }
+    EXPECT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
+}
+
+TEST_F(VulkanPipelineTest, SubmitsLabelsWhenMarkersAreDisabled)
+{
+    if (!initializeDevice(false, false, true))
+        GTEST_SKIP() << "Vulkan device is unavailable.";
+    const auto* nativeContext = static_cast<Vulkan::VulkanContext*>(context);
+    EXPECT_EQ(nativeContext->beginDebugLabel(), nullptr);
+    EXPECT_EQ(nativeContext->endDebugLabel(), nullptr);
+    FrameProcess::Description description = {};
+    description.maxFramesInFlight = 1;
+    description.numCommandListJobThreads = 1;
+    frameProcess = device->createFrameProcess(description);
+    ASSERT_NE(frameProcess, nullptr);
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    const F32 color[] = { 1, 0, 0, 1 };
+    list.begin();
+    list.beginLabel("disabled", color);
+    list.endLabel();
+    list.end();
+    CommandList* lists[] = { &list };
+    frameProcess->beginFrame({});
+    ASSERT_EQ(frameProcess->submitCommandLists(CommandQueueType_Graphics, lists, 1), RecluseResult_Ok);
+    ASSERT_EQ(device->processFrame(frameProcess->endFrame()), RecluseResult_Ok);
+    EXPECT_EQ(frameProcess->waitIdle(), RecluseResult_Ok);
 }
 
 TEST_F(VulkanPipelineTest, CreateComputePipeline)

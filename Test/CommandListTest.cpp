@@ -43,6 +43,75 @@ TEST(CommandListTest, SimpleCommand)
     EXPECT_EQ(list.getNumChunks(), 0);
 }
 
+TEST(CommandListTest, NestedLabelsCaptureSnapshotsAndBalance)
+{
+    memory_arena arena(R_MB(16));
+    CommandList list(arena);
+    char name[] = "outer";
+    F32 color[] = { 0.1f, 0.2f, 0.3f, 0.4f };
+    list.begin();
+    list.endLabel();
+    list.beginLabel(nullptr, color);
+    list.beginLabel(name, nullptr);
+    list.beginLabel(name, color);
+    name[0] = 'X';
+    color[0] = 0.9f;
+    list.beginLabel("inner", color);
+    list.endLabel();
+    list.end();
+    EXPECT_EQ(list.getStatus(), CommandListStatus_Recording);
+    list.endLabel();
+    list.endLabel();
+    list.end();
+    ASSERT_EQ(list.getStatus(), CommandListStatus_Ready);
+
+    UPtr cursor = list.getPrimaryChunk().baseAddress + sizeof(CommandHeader);
+    auto* header = reinterpret_cast<CommandHeader*>(cursor);
+    ASSERT_EQ(header->opcode, CommandOpcode_BeginLabel);
+    ASSERT_EQ(header->size, sizeof(BeginLabelCommand));
+    auto* label = CommandHeader::dataOffset<BeginLabelCommand>(header);
+    EXPECT_STREQ(label->label, "outer");
+    EXPECT_FLOAT_EQ(label->color[0], 0.1f);
+    EXPECT_FLOAT_EQ(label->color[3], 0.4f);
+    cursor += CommandHeader::packetSizeBytes(header);
+    header = reinterpret_cast<CommandHeader*>(cursor);
+    ASSERT_EQ(header->opcode, CommandOpcode_BeginLabel);
+    label = CommandHeader::dataOffset<BeginLabelCommand>(header);
+    EXPECT_STREQ(label->label, "inner");
+    EXPECT_FLOAT_EQ(label->color[0], 0.9f);
+    cursor += CommandHeader::packetSizeBytes(header);
+    for (int i = 0; i < 2; ++i)
+    {
+        header = reinterpret_cast<CommandHeader*>(cursor);
+        ASSERT_EQ(header->opcode, CommandOpcode_EndLabel);
+        EXPECT_EQ(header->size, 0);
+        cursor += CommandHeader::packetSizeBytes(header);
+    }
+    header = reinterpret_cast<CommandHeader*>(cursor);
+    ASSERT_EQ(header->opcode, CommandOpcode_End);
+    EXPECT_EQ(cursor + sizeof(CommandHeader), list.getPrimaryChunk().baseAddress + list.getPrimaryChunk().sizeBytes);
+
+    list.reset();
+    list.begin();
+    list.beginLabel("after reset", color);
+    list.endLabel();
+    list.end();
+    EXPECT_EQ(list.getStatus(), CommandListStatus_Ready);
+}
+
+TEST(CommandListTest, MovingOpenLabelPreservesNesting)
+{
+    memory_arena arena(R_MB(32));
+    CommandList original(arena);
+    const F32 color[] = { 1, 0, 0, 1 };
+    original.begin();
+    original.beginLabel("scope", color);
+    CommandList moved(std::move(original));
+    moved.endLabel();
+    moved.end();
+    EXPECT_EQ(moved.getStatus(), CommandListStatus_Ready);
+}
+
 TEST(CommandListTest, TableBindingsCaptureIndependentSnapshots)
 {
     memory_arena arena(R_MB(16));

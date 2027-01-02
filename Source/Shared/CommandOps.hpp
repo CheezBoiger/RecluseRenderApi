@@ -57,6 +57,8 @@ enum CommandOpcode : u16
     CommandOpcode_CopyBuffer,
     CommandOpcode_AllocateConstantBuffer,
     CommandOpcode_BuildAccelerationStructure,
+    CommandOpcode_BeginLabel,
+    CommandOpcode_EndLabel,
 
     CommandOpcode_Count,
 };
@@ -114,6 +116,12 @@ struct CommandListDescription
 struct BindPipelineCommand
 {
     PipelineId      pipeline;
+};
+
+struct BeginLabelCommand
+{
+    const char* label;
+    F32 color[4];
 };
 
 struct BindVertexBufferCommand

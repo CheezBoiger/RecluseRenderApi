@@ -5,6 +5,7 @@
 #include "VulkanFrameProcess.hpp"
 #include "VulkanSwapchain.hpp"
 #include "VulkanAdapter.hpp"
+#include "VulkanContext.hpp"
 #include "VulkanCopy.hpp"
 
 #include <Shared/CommandOps.hpp>
@@ -25,6 +26,8 @@ VkResult VulkanCommandListEncoder::encode(const CommandStreamChunk& chunk, State
         std::array<CommandEncodeFn, CommandOpcode_Count> table = { };
         table[CommandOpcode_Begin] = &VulkanCommandListEncoder::encodeBegin;
         table[CommandOpcode_End] = &VulkanCommandListEncoder::encodeEnd;
+        table[CommandOpcode_BeginLabel] = &VulkanCommandListEncoder::encodeBeginLabel;
+        table[CommandOpcode_EndLabel] = &VulkanCommandListEncoder::encodeEndLabel;
         table[CommandOpcode_BarrierTransition] = &VulkanCommandListEncoder::encodeBarrierTransition;
         table[CommandOpcode_ExecuteBundles] = &VulkanCommandListEncoder::encodeExecuteBundles;
         table[CommandOpcode_ClearRenderTarget] = &VulkanCommandListEncoder::encodeClearRenderTarget;
@@ -337,6 +340,33 @@ void VulkanCommandListEncoder::encodeBuildAccelerationStructure(const CommandStr
     vkCmdPipelineBarrier(tracker.commandbuffer, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
     m_buildStates[destination] = std::move(current);
+}
+
+void VulkanCommandListEncoder::encodeBeginLabel(const CommandStreamChunk&, UPtr address, StateTracker& tracker)
+{
+    const auto begin = tracker.device.getAdapter()->getContext()->beginDebugLabel();
+    if (begin)
+    {
+        if (!barriers.empty())
+            flushBarriers(tracker);
+        const auto* command = CommandHeader::dataOffset<BeginLabelCommand>(reinterpret_cast<void*>(address));
+        VkDebugUtilsLabelEXT label = {};
+        label.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+        label.pLabelName = command->label;
+        std::memcpy(label.color, command->color, sizeof(label.color));
+        begin(tracker.commandbuffer, &label);
+    }
+}
+
+void VulkanCommandListEncoder::encodeEndLabel(const CommandStreamChunk&, UPtr, StateTracker& tracker)
+{
+    const auto end = tracker.device.getAdapter()->getContext()->endDebugLabel();
+    if (end)
+    {
+        if (!barriers.empty())
+            flushBarriers(tracker);
+        end(tracker.commandbuffer);
+    }
 }
 
 void VulkanCommandListEncoder::encodeBegin(const CommandStreamChunk& chunk, UPtr, StateTracker& tracker)

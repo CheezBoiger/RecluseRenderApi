@@ -152,6 +152,8 @@ private:
 
     void encodeBegin(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeEnd(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeBeginLabel(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
+    void encodeEndLabel(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeBarrierTransition(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeExecuteBundles(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
     void encodeClearRenderTarget(const CommandStreamChunk& chunk, UPtr address, StateTracker& tracker);
